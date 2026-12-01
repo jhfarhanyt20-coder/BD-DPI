@@ -23,6 +23,16 @@ int main(void)
     UpdTagsFromJson(json, tags, sizeof tags);
     CHECK(strcmp(tags, "v0.0.4,v0.0.3,v0.0.2,v0.0.1") == 0);
 
+    const char *atom =
+        "<feed><entry><id>tag:github.com,2008:Repository/1/v0.0.3</id>"
+        "<link rel=\"alternate\" type=\"text/html\" href=\"https://github.com/jhfarhanyt20-coder/BD-DPI/releases/tag/v0.0.3\"/>"
+        "<content>see /releases/tag/v0.0.3 &lt;b&gt;</content></entry>"
+        "<entry><link rel=\"alternate\" href=\"https://github.com/jhfarhanyt20-coder/BD-DPI/releases/tag/v0.0.2\"/></entry>"
+        "<entry><link rel=\"alternate\" href=\"https://github.com/x/y/releases/tag/nightly\"/></entry></feed>";
+    UpdTagsFromAtom(atom, tags, sizeof tags);
+    if (strcmp(tags, "v0.0.3,v0.0.2") != 0) printf("atom tags: [%s]\n", tags);
+    CHECK(strcmp(tags, "v0.0.3,v0.0.2") == 0);
+
     char newest[40];
     // this build is BDDPI_VERSION_STR; count from a list around it
     long long self = UpdSelf();

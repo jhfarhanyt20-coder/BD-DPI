@@ -37,6 +37,7 @@ static long long UpdVer(const char *s)
         part[i] = v;
         if (i < 2) { if (*s != '.') return -1; s++; }
     }
+    if (*s) return -1;   /* nothing may follow the version */
     return part[0] * 1000000000000LL + part[1] * 1000000LL + part[2];
 }
 static long long UpdSelf(void) { return UpdVer(BDDPI_VERSION_STR); }
@@ -127,13 +128,49 @@ static bool UpdHttpGet(const WCHAR *host, const WCHAR *path, char **out, DWORD *
     return ok;
 }
 
-/* The release list now: "v0.0.3,v0.0.2,..." (false when GitHub could not be reached). */
+/* every ".../releases/tag/<tag>" link of GitHub's releases feed (Atom), joined with commas */
+static void UpdTagsFromAtom(const char *xml, char *out, size_t outSize)
+{
+    out[0] = 0;
+    int count = 0;
+    const char *p = xml;
+    while (p && count < UPD_MAX_TAGS && (p = strstr(p, "/releases/tag/")) != NULL) {
+        const char *s = p + 14, *e = s;
+        while (*e && *e != '"' && *e != '<' && *e != '\'' && *e != '&' && *e != ' ' && *e != '\n' && *e != '\r' && *e != '\t' && e - s < 39) e++;
+        char tag[40]; memcpy(tag, s, e - s); tag[e - s] = 0;
+        p = e;
+        if (UpdVer(tag) < 0) continue;
+        bool seen = false;   /* each entry links its tag more than once */
+        for (const char *q = out; *q;) {
+            const char *c = strchr(q, ',');
+            size_t len = c ? (size_t)(c - q) : strlen(q);
+            if (len == strlen(tag) && strncmp(q, tag, len) == 0) { seen = true; break; }
+            q = c ? c + 1 : q + len;
+        }
+        if (seen) continue;
+        if (out[0]) strncat_s(out, outSize, ",", _TRUNCATE);
+        strncat_s(out, outSize, tag, _TRUNCATE);
+        count++;
+    }
+}
+
+/*
+ * The release list now: "v0.0.3,v0.0.2,..." (false when GitHub could not be reached).
+ * The releases feed comes first: unlike GitHub's API it has no 60-an-hour limit
+ * per internet address, which many users behind one ISP address would share.
+ */
 static bool UpdFetchTags(char *out, size_t outSize)
 {
-    char *json = NULL; DWORD len = 0;
-    if (!UpdHttpGet(L"api.github.com", L"/repos/" UPD_REPO L"/releases?per_page=50", &json, &len, 4 * 1024 * 1024, L"Accept: application/vnd.github+json\r\n")) return false;
-    UpdTagsFromJson(json, out, outSize);
-    free(json);
+    char *body = NULL; DWORD len = 0;
+    out[0] = 0;
+    if (UpdHttpGet(L"github.com", L"/" UPD_REPO L"/releases.atom", &body, &len, 4 * 1024 * 1024, NULL)) {
+        UpdTagsFromAtom(body, out, outSize);
+        free(body);
+        if (out[0]) return true;
+    }
+    if (!UpdHttpGet(L"api.github.com", L"/repos/" UPD_REPO L"/releases?per_page=50", &body, &len, 4 * 1024 * 1024, L"Accept: application/vnd.github+json\r\n")) return false;
+    UpdTagsFromJson(body, out, outSize);
+    free(body);
     return out[0] != 0;
 }
 
