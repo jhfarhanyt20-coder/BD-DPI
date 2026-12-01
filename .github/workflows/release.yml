@@ -1,0 +1,69 @@
+name: Release BD DPI
+
+# Runs on a version tag (v0.0.1, v0.0.2, ...): checks the tag matches
+# src/version.h and is exactly one step after the previous release, runs the
+# update-rule tests, builds the app and installer, then publishes ONE release.
+# The app's updater reads this release list and downloads BD-DPI-Setup.exe.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify tag matches src/version.h
+        run: |
+          $h = Get-Content src/version.h -Raw
+          $v = [regex]::Match($h, 'BDDPI_VERSION_STR\s+"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+          if (-not $v) { throw "No version in src/version.h" }
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match src/version.h ($v)" }
+          foreach ($n in 'MAJOR','MINOR','PATCH') {
+            if ($h -notmatch "BDDPI_VER_$n\s+[0-9]+") { throw "BDDPI_VER_$n missing" }
+          }
+          $parts = $v.Split('.')
+          if ($h -notmatch "BDDPI_VER_MAJOR\s+$($parts[0])\b" -or $h -notmatch "BDDPI_VER_MINOR\s+$($parts[1])\b" -or $h -notmatch "BDDPI_VER_PATCH\s+$($parts[2])\b") { throw "The numeric version does not match $v" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+
+      - name: Versions go up one step at a time
+        run: |
+          $prev = git tag --list 'v*' | Where-Object { $_ -ne $env:GITHUB_REF_NAME } |
+            ForEach-Object { [version]($_.TrimStart('v')) } | Sort-Object | Select-Object -Last 1
+          $now = [version]$env:VERSION
+          if ($prev) {
+            $ok = ($now.Major -eq $prev.Major -and $now.Minor -eq $prev.Minor -and $now.Build -eq $prev.Build + 1)
+            if (-not $ok) { throw "v$now must be exactly one step after v$prev (v$($prev.Major).$($prev.Minor).$($prev.Build + 1))" }
+          }
+
+      - name: Update-rule tests
+        run: cmd /c test.bat
+
+      - name: Build
+        run: cmd /c build.bat
+
+      - name: Check the build
+        run: |
+          foreach ($f in 'build/BDDpi.exe','dist/BD-DPI-Setup.exe') { if (-not (Test-Path $f)) { throw "$f missing" } }
+          $pv = (Get-Item build/BDDpi.exe).VersionInfo.ProductVersion
+          if ($pv -ne $env:VERSION) { throw "BDDpi.exe says $pv, expected $env:VERSION" }
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = "BD DPI $env:VERSION`n`nDownload **BD-DPI-Setup.exe** and run it (per-user install, no admin).`nBD DPI updates itself: it offers each new version, and pauses after two missed updates until you install the current one."
+          gh release create $env:GITHUB_REF_NAME dist/BD-DPI-Setup.exe --title "BD DPI $env:VERSION" --notes $notes --verify-tag --repo $env:GITHUB_REPOSITORY
