@@ -60,6 +60,9 @@ static int   g_updBehind = 0;               /* releases newer than this build  *
 static int   g_updState = 0;                /* 0 idle, 1 downloading, 2 failed */
 static WCHAR g_updFile[MAX_PATH];
 static bool  g_updNotified = false;
+static bool  g_updChecking = false;          /* a check is running            */
+static bool  g_updChecked = false;           /* the list was read this session */
+static bool  g_updCheckFailed = false;       /* the last check could not connect */
 static bool  UpdBlocked(void) { return g_updBehind >= UPD_BLOCK_AT; }
 
 /* ------------------------------------------------------------ engine */
@@ -89,7 +92,7 @@ static ULONG_PTR g_gdip;
 enum {
     H_NONE, H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_ENGINE, H_STARTUP,
     H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS,
-    H_XS, H_YS, H_LINK, H_LL, H_KD, H_KR, H_FK, H_PRESET, H_UPDATE
+    H_XS, H_YS, H_LINK, H_LL, H_KD, H_KR, H_FK, H_PRESET, H_UPDATE, H_CHECK
 };
 enum { ID_SHOW = 200, ID_TOGGLE, ID_EXIT, HK_NEXT = 1, HK_PREV, HK_TOGGLE, HK_P0 = 10 };
 
@@ -380,13 +383,14 @@ static Box HitBox(int id)
     case H_FK:      return {RX, LAT_Y[3], RR - RX, 54};
     case H_PRESET:  return {RX, 410, RR - RX, 38};
     case H_UPDATE:  return UpdBlocked() ? Box{W / 2 - 120, 318, 240, 46} : Box{W - 92 - 140, 8, 132, 28};
+    case H_CHECK:   return {RR - 186, 462, 186, 30};
     }
     return {0, 0, 0, 0};
 }
 
 static int HitTest(REAL x, REAL y)
 {
-    static const int common[] = {H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_ENGINE, H_STARTUP};
+    static const int common[] = {H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_ENGINE, H_STARTUP, H_CHECK};
     static const int tab0[] = {H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS};
     static const int tab1[] = {H_XS, H_YS, H_LINK};
     static const int tab2[] = {H_LL, H_KD, H_KR, H_FK, H_PRESET};
@@ -627,12 +631,27 @@ static void PaintMain(Graphics &g)
     Box s = HitBox(H_STARTUP);
     Toggle(g, s.x, s.y + 5, StartupOn(), g_hover == H_STARTUP);
     Txt(g, L"Start with Windows", s.x + 50, s.y, 170, s.h, 13, C(COL_DIM));
-    Icon(g, IC_KEYBOARD, RR - 300, 460, 20, 32, 13, C(COL_DIM2));
-    Txt(g, L"Ctrl+Alt+\x2191/\x2193  stage    Ctrl+Alt+1-4  select", RR - 276, 460, 276, 32, 12, C(COL_DIM2), AL_R, F_NUM);
+    /* hotkeys live in the title bar now; the footer's right side is about updates */
+    Icon(g, IC_KEYBOARD, 230, 0, 20, 44, 12, C(COL_DIM2));
+    Txt(g, L"Ctrl+Alt+\x2191/\x2193 stage   1-4 select   0 engine", 254, 0, 300, 44, 11, C(COL_DIM2), AL_L, F_NUM);
 
     /* ---------- updates */
     WCHAR latest[40] = L"";
     MultiByteToWideChar(CP_UTF8, 0, g_updLatest, -1, latest, 40);
+    {   /* version, update state, and the check / update button */
+        WCHAR st[96];
+        if (g_updState == 1) swprintf(st, 96, L"Downloading %s\x2026", latest);
+        else if (g_updState == 2) swprintf(st, 96, L"Download failed, try again");
+        else if (g_updChecking) swprintf(st, 96, L"v%s  \x00B7  Checking\x2026", BDDPI_VERSION_W);
+        else if (g_updBehind > 0) swprintf(st, 96, L"v%s  \x00B7  %s is available", BDDPI_VERSION_W, latest);
+        else if (g_updCheckFailed) swprintf(st, 96, L"v%s  \x00B7  Could not reach GitHub", BDDPI_VERSION_W);
+        else if (g_updChecked) swprintf(st, 96, L"v%s  \x00B7  Up to date", BDDPI_VERSION_W);
+        else swprintf(st, 96, L"Version %s", BDDPI_VERSION_W);
+        Box cb = HitBox(H_CHECK);
+        Txt(g, st, RX + 240, cb.y, cb.x - RX - 252, cb.h, 12, C(g_updBehind > 0 ? COL_ACCENT : COL_DIM), AL_R, F_NUM);
+        Button(g, cb, IC_DOWNLOAD, g_updBehind > 0 ? L"UPDATE NOW" : L"CHECK FOR UPDATES",
+               g_updBehind > 0 ? COL_ACCENT : 0, g_updBehind > 0 ? 0x000000 : COL_TEXT, g_hover == H_CHECK, g_updBehind == 0);
+    }
     const WCHAR *label = g_updState == 1 ? L"DOWNLOADING\x2026" : g_updState == 2 ? L"TRY AGAIN" : NULL;
     if (UpdBlocked()) {
         SolidBrush dim(C(COL_BG, 225));
@@ -725,6 +744,10 @@ static void Click(int id, REAL x, REAL y)
 {
     switch (id) {
     case H_UPDATE: StartUpdate(); break;
+    case H_CHECK:
+        if (g_updBehind > 0) StartUpdate();
+        else if (!g_updChecking) { g_updChecking = true; Redraw(); CheckForUpdates(); }
+        break;
     case H_MIN: ShowWindow(g_wnd, SW_MINIMIZE); break;
     case H_CLOSE: ShowWindow(g_wnd, SW_HIDE); break;
     case H_TAB0: case H_TAB1: case H_TAB2: g_tab = id - H_TAB0; Redraw(); break;
@@ -840,7 +863,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == TM_UPDATE) { SetTimer(h, TM_UPDATE, UPD_EVERY, NULL); CheckForUpdates(); }
         return 0;
     case WM_UPDCHECK:
-        if (wp) OnUpdateList();
+        g_updChecking = false;
+        g_updCheckFailed = !wp;
+        if (wp) { g_updChecked = true; OnUpdateList(); }
+        Redraw();
         return 0;
     case WM_UPDDONE:
         if (wp) {
