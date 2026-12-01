@@ -65,5 +65,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $notes = "BD DPI $env:VERSION`n`nDownload **BD-DPI-Setup.exe** and run it (per-user install, no admin).`nBD DPI updates itself: it offers each new version, and pauses after two missed updates until you install the current one."
+          $notes = "BD DPI $env:VERSION`n`nDownload **BD-DPI-Setup.exe** and run it (per-user install). Game mode asks for admin once to install the game driver (Raw Accel, MIT); say No to keep desktop mode only.`nBD DPI updates itself: it offers each new version, and pauses after two missed updates until you install the current one."
           gh release create $env:GITHUB_REF_NAME dist/BD-DPI-Setup.exe --title "BD DPI $env:VERSION" --notes $notes --verify-tag --repo $env:GITHUB_REPOSITORY

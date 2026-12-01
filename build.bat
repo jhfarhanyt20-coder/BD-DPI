@@ -1,5 +1,6 @@
 @echo off
 rem Builds build\BDDpi.exe and the installer dist\BD-DPI-Setup.exe (MSVC Build Tools, x64).
+rem The installer also carries the official signed Raw Accel game driver files (third_party\rawaccel).
 rem Finds Visual Studio / Build Tools with vswhere, so it also runs on GitHub's build machines.
 setlocal
 cd /d "%~dp0"
@@ -18,11 +19,24 @@ if not exist dist mkdir dist
 set CF=/nologo /O1 /MT /GS- /GR- /EHs-c- /W3 /utf-8 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS
 set LF=/link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker' uiAccess='false'"
 
+rem game driver code: its own unit, C++17 (the vendored Raw Accel headers need it)
+cl %CF% /std:c++17 /c /Fobuild\game_driver.obj src\game_driver.cpp || exit /b 1
+
 rc /nologo /fo build\app.res src\app.rc || exit /b 1
-cl %CF% /Fobuild\ src\bddpi.cpp build\app.res /Fe:build\BDDpi.exe %LF% || exit /b 1
+cl %CF% /Fobuild\ src\bddpi.cpp build\game_driver.obj build\app.res /Fe:build\BDDpi.exe %LF% || exit /b 1
+
+rem the bundled Raw Accel files must be exactly the official signed ones (tag v1.7.1, signed\x64)
+call :sha third_party\rawaccel\x64\installer.exe a102090ca005f5db8bb042b0ac84ddd1901fd021b03bc6e23289149fccf73114 || exit /b 1
+call :sha third_party\rawaccel\x64\uninstaller.exe 32013a0b17355c680f573d30d6dc5f34acbdfbbb0aa0568052ca283b53625e7a || exit /b 1
+call :sha third_party\rawaccel\x64\driver\rawaccel.sys 8a62c4deef2774b43a7363b352eda79897533a1080c9c26ffeff0559e43358d7 || exit /b 1
 
 rc /nologo /fo build\setup.res src\setup.rc || exit /b 1
-cl %CF% /Fobuild\ src\setup.cpp build\setup.res /Fe:dist\BD-DPI-Setup.exe %LF% || exit /b 1
+cl %CF% /Fobuild\ src\setup.cpp build\game_driver.obj build\setup.res /Fe:dist\BD-DPI-Setup.exe %LF% || exit /b 1
 
 echo.
 echo Done:  dist\BD-DPI-Setup.exe
+exit /b 0
+
+:sha
+powershell -NoProfile -Command "if ((Get-FileHash -LiteralPath '%~1' -Algorithm SHA256).Hash -ne '%~2') { exit 1 }" || (echo SHA-256 mismatch: %~1 & exit /b 1)
+exit /b 0

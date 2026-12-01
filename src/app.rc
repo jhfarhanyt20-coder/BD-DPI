@@ -1,6 +1,12 @@
 #include <winres.h>
 #include "version.h"
 1 ICON "bddpi.ico"
+/* BD DPI's own sounds (tools/make-sounds.py): one per stage, and engine off */
+201 WAVE "stage1.wav"
+202 WAVE "stage2.wav"
+203 WAVE "stage3.wav"
+204 WAVE "stage4.wav"
+205 WAVE "off.wav"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION BDDPI_VER_MAJOR,BDDPI_VER_MINOR,BDDPI_VER_PATCH,0

@@ -47,6 +47,7 @@ using namespace Gdiplus;
 #define IC_ROCKET   L"\xE945"
 #define IC_MOVE     L"\xE759"
 #define IC_INFO     L"\xE946"
+#define IC_GAME     L"\xE7FC"
 
 static inline Color C(DWORD rgb, BYTE a = 255)
 {

@@ -8,6 +8,11 @@
  * (1:1) and "Enhance pointer precision" is off so the numbers are exact.
  * Every Windows setting the app touches is changed for this session only and
  * restored on disable / exit / uninstall.
+ *
+ * Game mode: games and emulators read Raw Input, which the hook cannot change.
+ * When the game driver (game_driver.h) is running, the same numbers go to the
+ * driver instead and the hook stops scaling, so movement is never scaled twice.
+ * The driver is set back to "off" when the engine turns off and on exit.
  */
 #ifndef UNICODE
 #define UNICODE
@@ -15,6 +20,7 @@
 #endif
 #include "ui.h"
 #include "update.h"
+#include "game_driver.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -26,12 +32,16 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "winmm.lib")      /* PlaySound: the stage sounds */
+#include <mmsystem.h>
 
 #define NSTAGE      4
 #define WM_TRAY     (WM_APP + 1)
 #define WM_APPQUIT  (WM_APP + 2)
 #define WM_UPDCHECK (WM_APP + 3)            /* wParam 1 = the release list was read */
 #define WM_UPDDONE  (WM_APP + 4)            /* wParam 1 = installer downloaded      */
+#define WM_GAMEDRV  (WM_APP + 5)            /* wParam 1 = driver write ok, lParam 1 = on */
+#define WM_GAMETOOL (WM_APP + 6)            /* wParam = GD_RC_* of install / remove */
 #define TM_UPDATE   77
 #define UPD_EVERY   (6 * 60 * 60 * 1000)    /* look for updates every 6 hours */
 #define INJECT_TAG  0xBDD1u
@@ -44,13 +54,26 @@ static const DWORD STAGE_COL[NSTAGE] = {0x00D1FF, 0x2BE88A, 0xFFC400, 0xFF3DCB};
 
 /* ------------------------------------------------------------ settings */
 static int  g_base = 1000;
-static int  g_dpi[NSTAGE] = {400, 800, 1600, 3200};
+/* fixed DPI stages, like a gaming mouse: they never change; you only pick one */
+static const int STAGE_DPI[NSTAGE] = {800, 1600, 3200, 6400};
+static int  g_dpi[NSTAGE] = {800, 1600, 3200, 6400};
 static int  g_cur = 1;
 static int  g_xs = 100, g_ys = 100;
 static bool g_link = true, g_on = true;
 static bool g_lowlat = false, g_nofk = false;
 static int  g_kd = -1, g_kr = -1;           /* -1 = leave Windows value      */
 static int  g_tab = 0;
+static bool g_game = true;                  /* use the game driver when it runs */
+
+/* ------------------------------------------------------------ game mode */
+static GdStatus g_gd;                        /* last driver status            */
+static bool  g_gdStarted = false;            /* write worker running          */
+static bool  g_drvLive = false;              /* the driver confirmed "on"     */
+static bool  g_gameDirty = false;            /* our values may be in the driver */
+static bool  g_gdErr = false;                /* a write was refused: use the hook */
+static int   g_tool = 0;                     /* 1 installing, 2 removing      */
+static int   g_toolRc = -1;                  /* last GD_RC_* result           */
+static WCHAR g_drvDir[MAX_PATH];             /* <install>\driver              */
 
 /* ------------------------------------------------------------ updates */
 static char  g_updTags[UPD_MAX_TAGS * 16];  /* last known release list        */
@@ -90,11 +113,13 @@ static int g_hover = 0, g_drag = 0;
 static ULONG_PTR g_gdip;
 
 enum {
-    H_NONE, H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_ENGINE, H_STARTUP,
+    H_NONE, H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_TAB3, H_ENGINE, H_STARTUP,
     H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS,
-    H_XS, H_YS, H_LINK, H_LL, H_KD, H_KR, H_FK, H_PRESET, H_UPDATE, H_CHECK
+    H_XS, H_YS, H_LINK, H_LL, H_KD, H_KR, H_FK, H_PRESET, H_UPDATE, H_CHECK,
+    H_GAME, H_GINSTALL, H_GREMOVE, H_NVAL
 };
-enum { ID_SHOW = 200, ID_TOGGLE, ID_EXIT, HK_NEXT = 1, HK_PREV, HK_TOGGLE, HK_P0 = 10 };
+#define NTAB 4
+enum { ID_SHOW = 200, ID_TOGGLE, ID_EXIT, HK_NEXT = 1, HK_PREV, HK_TOGGLE, HK_ANEXT, HK_APREV, HK_P0 = 10 };
 
 static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -194,9 +219,21 @@ static void ApplyTuning(void)
     }
 }
 
+static void PutI(const WCHAR *k, int v);
+/* exit: the driver goes back to "off" (pass-through) before Windows settings */
+static void GameDriverOff(void)
+{
+    if (!g_gdStarted) return;
+    g_gdStarted = false;
+    if (GdStop(g_drvLive || g_gameDirty)) g_gameDirty = false;
+    g_drvLive = false;
+    PutI(L"GameWritten", g_gameDirty);
+}
+
 static void RestoreAll(void)
 {
     InterlockedExchange(&g_active, 0);
+    GameDriverOff();
     PointerRaw(false);
     TimerRes(false);
     if (o_kb) {
@@ -221,7 +258,8 @@ static void LoadSettings(void)
     g_base = Clamp(GetI(L"NativeDPI", 1000), 100, 20000);
     for (int i = 0; i < NSTAGE; i++) {
         swprintf(k, 16, L"Stage%d", i + 1);
-        g_dpi[i] = Clamp(GetI(k, g_dpi[i]), DPI_MIN, DPI_MAX);
+        g_dpi[i] = STAGE_DPI[i];          /* fixed: older saved stage values are not used */
+        (void)k;
     }
     g_cur    = Clamp(GetI(L"Stage", 2) - 1, 0, NSTAGE - 1);
     g_xs     = Clamp(GetI(L"XSens", 100), 10, 400);
@@ -232,6 +270,8 @@ static void LoadSettings(void)
     g_nofk   = GetI(L"NoFilterKeys", 0) != 0;
     g_kd     = Clamp(GetI(L"KeyDelay", -1), -1, 3);
     g_kr     = Clamp(GetI(L"KeyRate", -1), -1, 31);
+    g_game   = GetI(L"GameMode", 1) != 0;
+    g_gameDirty = GetI(L"GameWritten", 0) != 0;
     /* the last release list seen online decides offline too */
     WCHAR w[UPD_MAX_TAGS * 16];
     GetPrivateProfileStringW(L"Update", L"Releases", L"", w, UPD_MAX_TAGS * 16, g_ini);
@@ -256,6 +296,7 @@ static void SaveSettings(void)
     PutI(L"LinkXY", g_link); PutI(L"Enabled", g_on);
     PutI(L"LowLatency", g_lowlat); PutI(L"NoFilterKeys", g_nofk);
     PutI(L"KeyDelay", g_kd); PutI(L"KeyRate", g_kr);
+    PutI(L"GameMode", g_game); PutI(L"GameWritten", g_gameDirty);
 }
 
 static bool StartupOn(void)
@@ -285,6 +326,19 @@ static void SetStartup(bool on)
 /* =============================================================== state */
 static void Redraw(void) { InvalidateRect(g_wnd, NULL, FALSE); }
 
+/* the driver scales instead of the hook: engine on, game mode on, driver running */
+static bool UseDriver(void)
+{
+    return g_on && !UpdBlocked() && g_game && !g_gdErr && g_gd.state == GD_ACTIVE;
+}
+
+/* the hook scales only when the driver neither should nor still does */
+static void SetHook(void)
+{
+    bool live = g_on && !UpdBlocked();
+    InterlockedExchange(&g_active, live && !UseDriver() && !g_drvLive ? 1 : 0);
+}
+
 static void UpdateEngine(void)
 {
     double f = (double)g_dpi[g_cur] / g_base;
@@ -293,12 +347,19 @@ static void UpdateEngine(void)
     /* two missed updates: the engine stays off until BD DPI is updated */
     bool live = g_on && !UpdBlocked();
     PointerRaw(live);
-    InterlockedExchange(&g_active, live ? 1 : 0);
+    /* game driver: latest value wins, the worker writes at most once per second */
+    if (g_gdStarted) {
+        if (UseDriver())
+            GdApply(true, GdOutputDpi(g_dpi[g_cur], g_base, g_xs), GdYxRatio(g_xs, g_ys));
+        else if (g_drvLive || g_gameDirty)
+            GdApply(false, 1000, 1);
+    }
+    SetHook();
     if (UpdBlocked())
         swprintf(g_nid.szTip, 128, L"BD DPI  |  Update required");
     else
-        swprintf(g_nid.szTip, 128, L"BD DPI  |  %s  |  %d DPI  |  X %d%%  Y %d%%",
-                 g_on ? L"ON" : L"OFF", g_dpi[g_cur], g_xs, g_ys);
+        swprintf(g_nid.szTip, 128, L"BD DPI  |  %s%s  |  %d DPI  |  X %d%%  Y %d%%",
+                 g_on ? L"ON" : L"OFF", UseDriver() ? L"  |  GAME" : L"", g_dpi[g_cur], g_xs, g_ys);
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     SaveSettings();
@@ -341,7 +402,10 @@ static void ShowOsd(void)
     SetWindowPos(g_osd, HWND_TOPMOST, (wa.left + wa.right - w) / 2, wa.bottom - hh - (int)(90 * g_ui),
                  w, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_osd, NULL, FALSE);
-    SetTimer(g_osd, 1, 1100, NULL);
+    /* about one and a half seconds, then it goes away by itself */
+    SetTimer(g_osd, 1, 1500, NULL);
+    /* BD DPI's own sound: a higher stage sounds higher; engine off falls */
+    PlaySoundW(MAKEINTRESOURCEW(g_on ? 201 + g_cur : 205), g_inst, SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
 }
 
 static void SelectStage(int i, bool osd)
@@ -365,8 +429,8 @@ static Box HitBox(int id)
     switch (id) {
     case H_MIN:     return {W - 92, 0, 46, 44};
     case H_CLOSE:   return {W - 46, 0, 46, 44};
-    case H_TAB0: case H_TAB1: case H_TAB2:
-                    return {RX + (id - H_TAB0) * 132.0f, 60, 124, 36};
+    case H_TAB0: case H_TAB1: case H_TAB2: case H_TAB3:
+                    return {RX + (id - H_TAB0) * 128.0f, 60, 124, 36};
     case H_ENGINE:  return {20, 438, 244, 54};
     case H_STARTUP: return {RX, 460, 230, 32};
     case H_TRACK:   return {TX0 - 12, TRACK_Y - 20, TX1 - TX0 + 24, 40};
@@ -374,6 +438,7 @@ static Box HitBox(int id)
                     return {RX + (id - H_CHIP0) * (CHIP_W + 12), 232, CHIP_W, 66};
     case H_NMINUS:  return {RR - 168, 332, 36, 36};
     case H_NPLUS:   return {RR - 36, 332, 36, 36};
+    case H_NVAL:    return {RR - 126, 332, 84, 36};        /* the number between - and +: click to type */
     case H_XS:      return {SL0 - 12, 168, SL1 - SL0 + 24, 36};
     case H_YS:      return {SL0 - 12, 234, SL1 - SL0 + 24, 36};
     case H_LINK:    return {RR - 170, 112, 170, 34};
@@ -384,16 +449,24 @@ static Box HitBox(int id)
     case H_PRESET:  return {RX, 410, RR - RX, 38};
     case H_UPDATE:  return UpdBlocked() ? Box{W / 2 - 120, 318, 240, 46} : Box{W - 92 - 140, 8, 132, 28};
     case H_CHECK:   return {RR - 186, 462, 186, 30};
+    case H_GAME:    return {RX, 258, RR - RX, 54};
+    case H_GINSTALL:
+        if (g_tool || !(g_gd.state == GD_NOT_INSTALLED || g_gd.state == GD_MISMATCH)) break;
+        return {RR - 212, 156 + 25, 196, 38};
+    case H_GREMOVE:
+        if (g_tool || !(g_gd.state == GD_ACTIVE || g_gd.state == GD_MISMATCH || g_gd.state == GD_RESTART)) break;
+        return {RX, 410, RR - RX, 38};
     }
     return {0, 0, 0, 0};
 }
 
 static int HitTest(REAL x, REAL y)
 {
-    static const int common[] = {H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_ENGINE, H_STARTUP, H_CHECK};
-    static const int tab0[] = {H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS};
+    static const int common[] = {H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_TAB3, H_ENGINE, H_STARTUP, H_CHECK};
+    static const int tab0[] = {H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS, H_NVAL};
     static const int tab1[] = {H_XS, H_YS, H_LINK};
     static const int tab2[] = {H_LL, H_KD, H_KR, H_FK, H_PRESET};
+    static const int tab3[] = {H_GINSTALL, H_GAME, H_GREMOVE};
     /* blocked by two missed updates: only Update now, minimize and close work */
     if (UpdBlocked()) {
         static const int only[] = {H_MIN, H_CLOSE, H_UPDATE};
@@ -402,8 +475,8 @@ static int HitTest(REAL x, REAL y)
     }
     if (g_updBehind > 0 && In(HitBox(H_UPDATE), x, y)) return H_UPDATE;
     for (int id : common) if (In(HitBox(id), x, y)) return id;
-    const int *t = g_tab == 0 ? tab0 : g_tab == 1 ? tab1 : tab2;
-    int n = g_tab == 0 ? 7 : g_tab == 1 ? 3 : 5;
+    const int *t = g_tab == 0 ? tab0 : g_tab == 1 ? tab1 : g_tab == 2 ? tab2 : tab3;
+    int n = g_tab == 0 ? 8 : g_tab == 1 ? 3 : g_tab == 2 ? 5 : 3;
     for (int i = 0; i < n; i++) if (In(HitBox(t[i]), x, y)) return t[i];
     return H_NONE;
 }
@@ -474,12 +547,107 @@ static void DrawMouse(Graphics &g, DWORD col)
     g.DrawArc(&bar, x0 + 14, y0 + bh - 96, bw - 28, 84.0f, 55, 70);
 }
 
+/* GAME tab: driver status, use toggle, notes, remove */
+static void PaintGame(Graphics &g)
+{
+    WCHAR b[96];
+    Section(g, IC_GAME, L"GAME MODE", 116);
+    Txt(g, L"For games and Android emulators", RR - 260, 116, 260, 24, 12, C(COL_DIM2), AL_R);
+
+    const WCHAR *title, *l1, *l2;
+    DWORD col = COL_DIM, l2col = COL_DIM2;
+    if (g_tool) {
+        title = g_tool == 1 ? L"Installing the game driver\x2026" : L"Removing the game driver\x2026";
+        l1 = L"Allow the Windows admin prompt.";
+        l2 = L"Your mouse pauses for a moment.";
+        col = COL_ACCENT;
+    } else switch (g_gd.state) {
+    case GD_RESTART:
+        title = L"Restart Windows to finish"; col = 0xFFC400;
+        l1 = L"The game driver is installed.";
+        l2 = L"Game mode turns on after the restart.";
+        break;
+    case GD_REMOVE_RESTART:
+        title = L"Restart Windows to finish removing"; col = 0xFFC400;
+        l1 = L"The game driver is removed.";
+        l2 = L"BD DPI uses the desktop engine now.";
+        break;
+    case GD_MISMATCH:
+        title = L"Game driver version mismatch"; col = COL_RED;
+        swprintf(b, 96, L"Installed: %d.%d.%d. BD DPI needs " GD_NEED_W L".", g_gd.major, g_gd.minor, g_gd.patch);
+        l1 = b;
+        l2 = L"Reinstall it to use game mode.";
+        break;
+    case GD_ACTIVE:
+        if (g_gdErr) {
+            title = L"The game driver refused the settings"; col = COL_RED;
+            l1 = L"BD DPI uses the desktop engine instead.";
+            l2 = L"Turn game mode off and on to try again.";
+        } else if (!g_game) {
+            title = L"Game mode off";
+            l1 = L"Only the desktop engine is used.";
+            l2 = L"Games are not scaled.";
+        } else if (!g_on || UpdBlocked()) {
+            title = L"Game mode ready";
+            l1 = L"Turn the engine on to use it.";
+            l2 = L"";
+        } else if (!g_drvLive) {
+            title = L"Turning on game mode\x2026"; col = COL_ACCENT;
+            l1 = L"A change takes about 1 second.";
+            l2 = L"";
+        } else {
+            title = L"Game mode active"; col = COL_GREEN;
+            l1 = L"Stages and X / Y work in games too.";
+            l2 = L"A stage change takes about 1 second.";
+        }
+        break;
+    default:
+        title = L"Game driver not installed";
+        l1 = L"Games read raw mouse input.";
+        l2 = L"Admin once. Mouse pauses briefly.";
+        break;
+    }
+    if (!g_tool && g_toolRc == GD_RC_CANCELED) { l2 = L"The admin prompt was declined."; l2col = COL_RED; }
+    else if (!g_tool && g_toolRc == GD_RC_FAILED) { l2 = L"The last driver step did not finish."; l2col = COL_RED; }
+    else if (!g_tool && g_toolRc == GD_RC_FILES) { l2 = L"Files missing: reinstall BD DPI."; l2col = COL_RED; }
+
+    /* status card */
+    Box ib = HitBox(H_GINSTALL);
+    REAL tw = (ib.w > 0 ? ib.x - 12 : RR - 16) - (RX + 48);
+    FillRR(g, C(COL_CARD), RX, 156, RR - RX, 88, 10);
+    Icon(g, IC_GAME, RX + 8, 156, 34, 54, 16, C(col));
+    Txt(g, title, RX + 48, 166, tw, 24, 16, C(col == COL_DIM ? COL_TEXT : col), AL_L, F_HEAD);
+    Txt(g, l1, RX + 48, 194, tw, 18, 12, C(COL_DIM));
+    Txt(g, l2, RX + 48, 214, tw, 18, 12, C(l2col));
+    if (ib.w > 0)
+        Button(g, ib, IC_DOWNLOAD, g_gd.state == GD_MISMATCH ? L"REINSTALL DRIVER" : L"INSTALL GAME DRIVER",
+               COL_ACCENT, 0x000000, g_hover == H_GINSTALL);
+
+    /* use toggle */
+    FillRR(g, C(COL_CARD), RX, 258, RR - RX, 54, 10);
+    Icon(g, IC_POWER, RX + 8, 258, 34, 54, 15, C(COL_ACCENT));
+    Txt(g, L"Use game mode", RX + 44, 266, 300, 20, 14, C(COL_TEXT), AL_L, F_HEAD);
+    Txt(g, L"Send DPI stages and X / Y to the game driver", RX + 44, 286, 380, 18, 11, C(COL_DIM2));
+    Toggle(g, RR - 56, 258 + 16, g_game, g_hover == H_GAME);
+
+    /* notes */
+    FillRR(g, C(0x0D1A1F), RX, 324, RR - RX, 72, 10);
+    Icon(g, IC_INFO, RX + 10, 324, 30, 72, 14, C(COL_ACCENT));
+    Txt(g, L"Uses the signed Raw Accel driver (MIT license). It replaces any", RX + 44, 330, RR - RX - 52, 20, 12, C(COL_DIM));
+    Txt(g, L"Raw Accel settings while on. Anti-cheat in some games may block", RX + 44, 350, RR - RX - 52, 20, 12, C(COL_DIM));
+    Txt(g, L"it. Without the driver, BD DPI still works on the desktop.", RX + 44, 370, RR - RX - 52, 20, 12, C(COL_DIM));
+
+    Box rb = HitBox(H_GREMOVE);
+    if (rb.w > 0) Button(g, rb, IC_DELETE, L"REMOVE GAME DRIVER", 0, COL_TEXT, g_hover == H_GREMOVE, true);
+}
+
 static void PaintMain(Graphics &g)
 {
     WCHAR b[96];
     DWORD scol = g_on ? STAGE_COL[g_cur] : 0x3A3A44;
 
-    TitleBar(g, W, L"BD DPI", L"Input Engine", g_hover == H_MIN ? 1 : g_hover == H_CLOSE ? 2 : 0, true);
+    /* the installed version, always visible next to the name */
+    TitleBar(g, W, L"BD DPI", L"v" BDDPI_VERSION_W, g_hover == H_MIN ? 1 : g_hover == H_CLOSE ? 2 : 0, true);
 
     /* ---------- left panel */
     SolidBrush pan(C(COL_PANEL));
@@ -492,7 +660,7 @@ static void PaintMain(Graphics &g)
     swprintf(b, 96, L"DPI   \x00B7   STAGE %d", g_cur + 1);
     Txt(g, b, 0, 364, 280, 20, 12, C(COL_DIM), AL_C, F_NUM);
     {   /* status pill */
-        const WCHAR *st = g_on ? L"ACTIVE" : L"DISABLED";
+        const WCHAR *st = !g_on ? L"DISABLED" : UseDriver() && g_drvLive ? L"GAME MODE" : L"ACTIVE";
         DWORD sc2 = g_on ? COL_GREEN : COL_DIM2;
         FillRR(g, C(sc2, 28), 140 - 52, 394, 104, 24, 12);
         SolidBrush d(C(sc2)); g.FillEllipse(&d, 140 - 40.0f, 403.0f, 6.0f, 6.0f);
@@ -508,9 +676,9 @@ static void PaintMain(Graphics &g)
     }
 
     /* ---------- tabs */
-    static const WCHAR *tn[] = {L"DPI", L"AXIS", L"LATENCY"};
-    static const WCHAR *ti[] = {IC_GAUGE, IC_MOVE, IC_ROCKET};
-    for (int i = 0; i < 3; i++) {
+    static const WCHAR *tn[] = {L"DPI", L"AXIS", L"LATENCY", L"GAME"};
+    static const WCHAR *ti[] = {IC_GAUGE, IC_MOVE, IC_ROCKET, IC_GAME};
+    for (int i = 0; i < NTAB; i++) {
         Box t = HitBox(H_TAB0 + i);
         bool sel = g_tab == i, hov = g_hover == H_TAB0 + i;
         if (sel) FillRR(g, C(COL_CARD2), t.x, t.y, t.w, t.h, 8);
@@ -524,7 +692,7 @@ static void PaintMain(Graphics &g)
     /* ---------- tab content */
     if (g_tab == 0) {
         Section(g, IC_GAUGE, L"DPI STAGES", 116);
-        Txt(g, L"Drag a marker or scroll to tune", RR - 260, 116, 260, 24, 12, C(COL_DIM2), AL_R);
+        Txt(g, L"Fixed stages: click one, or Ctrl+Alt+1-4", RR - 320, 116, 320, 24, 12, C(COL_DIM2), AL_R);
         /* track */
         FillRR(g, C(0x1E1E24), TX0, TRACK_Y - 2, TX1 - TX0, 4, 2);
         for (int v = 1000; v < DPI_MAX; v += 1000) {
@@ -569,7 +737,8 @@ static void PaintMain(Graphics &g)
         FillRR(g, C(g_hover == H_NPLUS ? 0x24242A : COL_CARD2), p.x, p.y, p.w, p.h, 8);
         Icon(g, IC_MINUS, m.x, m.y, m.w, m.h, 12, C(COL_TEXT));
         Icon(g, IC_PLUS, p.x, p.y, p.w, p.h, 12, C(COL_TEXT));
-        FillRR(g, C(COL_CARD), m.x + 42, m.y, 84, 36, 8);
+        FillRR(g, C(g_hover == H_NVAL ? COL_CARD2 : COL_CARD), m.x + 42, m.y, 84, 36, 8);
+        if (g_hover == H_NVAL) LineRR(g, C(COL_ACCENT, 140), m.x + 42.5f, m.y + .5f, 83, 35, 8);
         swprintf(b, 96, L"%d", g_base);
         Txt(g, b, m.x + 42, m.y, 84, 36, 18, C(COL_TEXT), AL_C, F_NUM, FontStyleBold);
         swprintf(b, 96, L"Speed multiplier   X \x00D7%.2f    Y \x00D7%.2f", (double)g_sx, (double)g_sy);
@@ -596,7 +765,7 @@ static void PaintMain(Graphics &g)
         Txt(g, L"horizontal and vertical speed, like on a gaming mouse.", RX + 44, 330, RR - RX - 52, 22, 12, C(COL_DIM));
         swprintf(b, 96, L"Effective speed   X \x00D7%.3f    Y \x00D7%.3f", (double)g_sx, (double)g_sy);
         Txt(g, b, RX, 384, RR - RX, 22, 12, C(COL_DIM), AL_L, F_NUM);
-    } else {
+    } else if (g_tab == 2) {
         Section(g, IC_ROCKET, L"LOW LATENCY", 116);
         Txt(g, L"Session only. Restored on exit.", RR - 260, 116, 260, 24, 12, C(COL_DIM2), AL_R);
         static const WCHAR *tt[4] = {L"Low latency mode", L"Key repeat delay", L"Key repeat rate", L"Instant keys"};
@@ -624,6 +793,8 @@ static void PaintMain(Graphics &g)
         swprintf(b, 96, L"%.0f /s", 2.5 + kr * (27.5 / 31.0));
         Txt(g, b, KS1 + 10, LAT_Y[2], RR - KS1 - 22, 54, 16, C(COL_TEXT), AL_R, F_NUM, FontStyleBold);
         Button(g, HitBox(H_PRESET), IC_ROCKET, L"APPLY GAMING PRESET", COL_ACCENT, 0x000000, g_hover == H_PRESET);
+    } else {
+        PaintGame(g);
     }
 
     /* ---------- footer */
@@ -633,22 +804,23 @@ static void PaintMain(Graphics &g)
     Txt(g, L"Start with Windows", s.x + 50, s.y, 170, s.h, 13, C(COL_DIM));
     /* hotkeys live in the title bar now; the footer's right side is about updates */
     Icon(g, IC_KEYBOARD, 230, 0, 20, 44, 12, C(COL_DIM2));
-    Txt(g, L"Ctrl+Alt+\x2191/\x2193 stage   1-4 select   0 engine", 254, 0, 300, 44, 11, C(COL_DIM2), AL_L, F_NUM);
+    Txt(g, L"Alt+\x2191/\x2193 stage   Ctrl+Alt+1-4 select   0 engine", 254, 0, 330, 44, 11, C(COL_DIM2), AL_L, F_NUM);
 
     /* ---------- updates */
     WCHAR latest[40] = L"";
     MultiByteToWideChar(CP_UTF8, 0, g_updLatest, -1, latest, 40);
     {   /* version, update state, and the check / update button */
         WCHAR st[96];
-        if (g_updState == 1) swprintf(st, 96, L"Downloading %s\x2026", latest);
-        else if (g_updState == 2) swprintf(st, 96, L"Download failed, try again");
-        else if (g_updChecking) swprintf(st, 96, L"v%s  \x00B7  Checking\x2026", BDDPI_VERSION_W);
-        else if (g_updBehind > 0) swprintf(st, 96, L"v%s  \x00B7  %s is available", BDDPI_VERSION_W, latest);
-        else if (g_updCheckFailed) swprintf(st, 96, L"v%s  \x00B7  Could not reach GitHub", BDDPI_VERSION_W);
-        else if (g_updChecked) swprintf(st, 96, L"v%s  \x00B7  Up to date", BDDPI_VERSION_W);
-        else swprintf(st, 96, L"Version %s", BDDPI_VERSION_W);
+        /* short words: the footer only has room for a few (the version is in the title bar) */
+        if (g_updState == 1) swprintf(st, 96, L"Downloading\x2026");
+        else if (g_updState == 2) swprintf(st, 96, L"Download failed");
+        else if (g_updChecking) swprintf(st, 96, L"Checking\x2026");
+        else if (g_updBehind > 0) swprintf(st, 96, L"%s ready", latest);
+        else if (g_updCheckFailed) swprintf(st, 96, L"No internet");
+        else if (g_updChecked) swprintf(st, 96, L"Up to date");
+        else swprintf(st, 96, L"v%s", BDDPI_VERSION_W);
         Box cb = HitBox(H_CHECK);
-        Txt(g, st, RX + 240, cb.y, cb.x - RX - 252, cb.h, 12, C(g_updBehind > 0 ? COL_ACCENT : COL_DIM), AL_R, F_NUM);
+        Txt(g, st, RX + 220, cb.y, cb.x - RX - 230, cb.h, 12, C(g_updBehind > 0 ? COL_ACCENT : g_updChecked && !g_updCheckFailed ? COL_GREEN : COL_DIM), AL_R, F_NUM);
         Button(g, cb, IC_DOWNLOAD, g_updBehind > 0 ? L"UPDATE NOW" : L"CHECK FOR UPDATES",
                g_updBehind > 0 ? COL_ACCENT : 0, g_updBehind > 0 ? 0x000000 : COL_TEXT, g_hover == H_CHECK, g_updBehind == 0);
     }
@@ -690,6 +862,70 @@ static void DragTo(int id, REAL x)
         else g_kr = Clamp((int)floorf(f * 31 + 0.5f), 0, 31);
         ApplyTuning(); SaveSettings(); Redraw();
     }
+}
+
+/* ===================================================== typing a number */
+/* A small edit box over the native DPI value or a stage card: Enter or
+   clicking elsewhere keeps the number (clamped to the allowed range), Esc
+   cancels. */
+#define WM_EDITDONE (WM_APP + 9)            /* wParam 1 = keep the typed value */
+static HWND    g_edit = NULL;
+static int     g_editId = 0;
+static WNDPROC g_editOld = NULL;
+static HFONT   g_editFont = NULL;
+
+static LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
+        PostMessageW(g_wnd, WM_EDITDONE, wp == VK_RETURN, 0);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == '\r' || wp == 27)) return 0;          /* no beep */
+    if (msg == WM_KILLFOCUS) PostMessageW(g_wnd, WM_EDITDONE, 1, 0);
+    return CallWindowProcW(g_editOld, h, msg, wp, lp);
+}
+
+static void BeginEdit(int id)
+{
+    if (g_edit) return;
+    Box b = HitBox(id);
+    int value = id == H_NVAL ? g_base : g_dpi[id - H_CHIP0];
+    /* a stage card: the box covers its number line only */
+    if (id != H_NVAL) { b.y += 30; b.h = 32; b.x += 10; b.w -= 20; }
+    int x = (int)(b.x * g_ui), y = (int)(b.y * g_ui), w = (int)(b.w * g_ui), hh = (int)(b.h * g_ui);
+    g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+                             x, y + (hh - (int)(24 * g_ui)) / 2, w, (int)(24 * g_ui), g_wnd, NULL, g_inst, NULL);
+    if (!g_edit) return;
+    g_editId = id;
+    if (!g_editFont)
+        g_editFont = CreateFontW(-(int)(18 * g_ui), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                 CLEARTYPE_QUALITY, 0, L"Bahnschrift");
+    SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_editFont, TRUE);
+    SendMessageW(g_edit, EM_SETLIMITTEXT, 5, 0);
+    WCHAR t[16]; swprintf(t, 16, L"%d", value);
+    SetWindowTextW(g_edit, t);
+    g_editOld = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)EditProc);
+    SetFocus(g_edit);
+    SendMessageW(g_edit, EM_SETSEL, 0, -1);                              /* type over it */
+}
+
+static void EndEdit(bool keep)
+{
+    if (!g_edit) return;
+    HWND e = g_edit; g_edit = NULL;
+    if (keep) {
+        WCHAR t[16] = L""; GetWindowTextW(e, t, 16);
+        int v = _wtoi(t);
+        if (t[0]) {
+            if (g_editId == H_NVAL) g_base = Clamp(v, 100, 20000);
+            else g_dpi[g_editId - H_CHIP0] = Clamp(v, DPI_MIN, DPI_MAX);
+            if (g_editId != H_NVAL) g_cur = g_editId - H_CHIP0;
+            UpdateEngine();
+        }
+    }
+    DestroyWindow(e);
+    SetFocus(g_wnd);
+    Redraw();
 }
 
 /* ============================================================ updates */
@@ -740,10 +976,40 @@ static void OnUpdateList(void)
     Redraw();
 }
 
+/* ========================================================== game driver */
+static DWORD WINAPI GameToolThread(LPVOID p)
+{
+    int rc = GdWaitElevated((HANDLE)p);
+    PostMessageW(g_wnd, WM_GAMETOOL, (WPARAM)rc, 0);
+    return 0;
+}
+
+/* install / remove in one elevated step (BDDpi.exe /install-game-driver) */
+static void RunGameTool(bool install)
+{
+    if (g_tool) return;
+    g_toolRc = -1;
+    if (!GdFilesOk(g_drvDir)) { g_toolRc = GD_RC_FILES; Redraw(); return; }
+    if (!install && (g_drvLive || g_gameDirty)) GdApply(false, 1000, 1);
+    bool canceled = false;
+    HANDLE h = GdRunElevated(g_wnd, g_exe, install, &canceled);
+    if (!h) { g_toolRc = canceled ? GD_RC_CANCELED : GD_RC_FAILED; Redraw(); return; }
+    g_tool = install ? 1 : 2;
+    HANDLE t = CreateThread(NULL, 0, GameToolThread, h, 0, NULL);
+    if (t) CloseHandle(t);
+    else { CloseHandle(h); g_tool = 0; g_toolRc = GD_RC_FAILED; }
+    Redraw();
+}
+
 static void Click(int id, REAL x, REAL y)
 {
     switch (id) {
+    case H_GAME: g_game = !g_game; g_gdErr = false; g_gd = GdQuery(); UpdateEngine(); break;
+    case H_GINSTALL: RunGameTool(true); break;
+    case H_GREMOVE: RunGameTool(false); break;
+    case H_TAB3: g_tab = 3; if (!g_tool) g_gd = GdQuery(); UpdateEngine(); break;
     case H_UPDATE: StartUpdate(); break;
+    case H_NVAL: BeginEdit(H_NVAL); break;
     case H_CHECK:
         if (g_updBehind > 0) StartUpdate();
         else if (!g_updChecking) { g_updChecking = true; Redraw(); CheckForUpdates(); }
@@ -753,7 +1019,9 @@ static void Click(int id, REAL x, REAL y)
     case H_TAB0: case H_TAB1: case H_TAB2: g_tab = id - H_TAB0; Redraw(); break;
     case H_ENGINE: Toggle(); break;
     case H_STARTUP: SetStartup(!StartupOn()); Redraw(); break;
-    case H_CHIP0: case H_CHIP1: case H_CHIP2: case H_CHIP3: SelectStage(id - H_CHIP0, false); break;
+    case H_CHIP0: case H_CHIP1: case H_CHIP2: case H_CHIP3:
+        if (id - H_CHIP0 != g_cur) SelectStage(id - H_CHIP0, true);   /* popup + sound on every change */
+        break;
     case H_NMINUS: g_base = Clamp(g_base - 50, 100, 20000); UpdateEngine(); break;
     case H_NPLUS:  g_base = Clamp(g_base + 50, 100, 20000); UpdateEngine(); break;
     case H_LINK: g_link = !g_link; if (g_link) g_ys = g_xs; UpdateEngine(); break;
@@ -763,15 +1031,13 @@ static void Click(int id, REAL x, REAL y)
         g_lowlat = true; g_nofk = true; g_kd = 0; g_kr = 31;
         ApplyTuning(); SaveSettings(); Redraw(); break;
     case H_TRACK: {
-        /* grab the nearest marker, else move the selected one */
-        int best = -1; REAL bd = 14;
+        /* stages are fixed: clicking near a marker picks that stage, nothing moves */
+        int best = -1; REAL bd = 40;
         for (int i = 0; i < NSTAGE; i++) {
             REAL d = fabsf(DpiToX(g_dpi[i]) - x);
-            if (d < bd || (d == bd && i == g_cur)) { bd = d; best = i; }
+            if (d < bd) { bd = d; best = i; }
         }
-        if (best >= 0 && best != g_cur) { g_cur = best; UpdateEngine(); }
-        else DragTo(H_TRACK, x);
-        g_drag = H_TRACK; SetCapture(g_wnd);
+        if (best >= 0 && best != g_cur) SelectStage(best, true);
         break;
     }
     case H_XS: case H_YS: case H_KD: case H_KR:
@@ -782,10 +1048,10 @@ static void Click(int id, REAL x, REAL y)
 
 static void Wheel(int id, int dir)
 {
-    if (id == H_TRACK) { g_dpi[g_cur] = Clamp(g_dpi[g_cur] + dir * 50, DPI_MIN, DPI_MAX); UpdateEngine(); }
-    else if (id >= H_CHIP0 && id <= H_CHIP3) {
-        int i = id - H_CHIP0;
-        g_dpi[i] = Clamp(g_dpi[i] + dir * 50, DPI_MIN, DPI_MAX); UpdateEngine();
+    /* over the stages the wheel moves to the next / previous stage (their DPI is fixed) */
+    if (id == H_TRACK || (id >= H_CHIP0 && id <= H_CHIP3)) {
+        int i = Clamp(g_cur + dir, 0, NSTAGE - 1);
+        if (i != g_cur) SelectStage(i, true);
     } else if (id == H_NMINUS || id == H_NPLUS) { g_base = Clamp(g_base + dir * 50, 100, 20000); UpdateEngine(); }
     else if (id == H_XS || id == H_YS) {
         if (id == H_XS || g_link) g_xs = Clamp(g_xs + dir * 5, 10, 400);
@@ -844,6 +1110,22 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         Click(HitTest(x, y), x, y);
         return 0;
     }
+    case WM_LBUTTONDBLCLK: {
+        /* double-click a stage card to type its DPI */
+        REAL x = (REAL)(GET_X_LPARAM(lp) / g_ui), y = (REAL)(GET_Y_LPARAM(lp) / g_ui);
+        int id = HitTest(x, y);
+        Click(id, x, y);                 /* stages are fixed: no typing there */
+        return 0;
+    }
+    case WM_CTLCOLOREDIT:
+        if ((HWND)lp == g_edit) {
+            static HBRUSH br = CreateSolidBrush(RGB(0x19, 0x19, 0x1E));
+            SetTextColor((HDC)wp, RGB(0xF2, 0xF2, 0xF5));
+            SetBkColor((HDC)wp, RGB(0x19, 0x19, 0x1E));
+            return (LRESULT)br;
+        }
+        break;
+    case WM_EDITDONE: EndEdit(wp != 0); return 0;
     case WM_LBUTTONUP: if (g_drag) { g_drag = 0; ReleaseCapture(); Redraw(); } return 0;
     case WM_MOUSEWHEEL: {
         POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -877,14 +1159,36 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_HOTKEY:
         if (UpdBlocked()) { ShowMain(); return 0; }
-        if (wp == HK_NEXT) SelectStage(g_cur + 1, true);
-        else if (wp == HK_PREV) SelectStage(g_cur - 1, true);
+        if (wp == HK_NEXT || wp == HK_ANEXT) SelectStage(g_cur + 1, true);
+        else if (wp == HK_PREV || wp == HK_APREV) SelectStage(g_cur - 1, true);
         else if (wp == HK_TOGGLE) Toggle();
         else if (wp >= HK_P0 && wp < HK_P0 + NSTAGE) SelectStage((int)wp - HK_P0, true);
         return 0;
     case WM_TRAY:
         if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) ShowMain();
         else if (lp == WM_RBUTTONUP) TrayMenu();
+        return 0;
+    case WM_GAMEDRV:
+        if (wp) {
+            g_drvLive = lp != 0;
+            g_gameDirty = lp != 0;
+        } else {
+            /* refused: fall back to the hook; nothing to clean if the driver is gone */
+            g_drvLive = false;
+            if (lp) g_gdErr = true;
+            g_gd = GdQuery();
+            if (g_gd.state != GD_ACTIVE) g_gameDirty = false;
+        }
+        SetHook();
+        PutI(L"GameWritten", g_gameDirty);
+        Redraw();
+        return 0;
+    case WM_GAMETOOL:
+        g_tool = 0;
+        g_toolRc = (int)wp;
+        g_gdErr = false;
+        g_gd = GdQuery();
+        UpdateEngine();
         return 0;
     case WM_APPQUIT: DestroyWindow(h); return 0;
     case WM_CLOSE: ShowWindow(h, SW_HIDE); return 0;
@@ -912,6 +1216,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
             if (p) { WaitForSingleObject(p, 5000); CloseHandle(p); }
         }
         return 0;
+    }
+
+    /* elevated helper: install / remove the game driver, then exit with GD_RC_* */
+    if (cmd && (wcsstr(cmd, GD_ARG_INSTALL) || wcsstr(cmd, GD_ARG_REMOVE))) {
+        WCHAR d[MAX_PATH];
+        GetModuleFileNameW(NULL, d, MAX_PATH);
+        WCHAR *s = wcsrchr(d, L'\\');
+        if (s) *s = 0;
+        wcscat_s(d, L"\\driver");
+        return GdElevatedMain(d, wcsstr(cmd, GD_ARG_INSTALL) != NULL);
     }
 
     HANDLE mtx = CreateMutexW(NULL, TRUE, L"BDDPI_single_instance");
@@ -944,7 +1258,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     if (!g_icon) g_icon = g_iconSm = LoadIconW(NULL, IDI_APPLICATION);
 
     WNDCLASSEXW wc = {sizeof wc};
-    wc.style = CS_DROPSHADOW;
+    wc.style = CS_DROPSHADOW | CS_DBLCLKS;     /* double-click a stage to type it */
     wc.lpfnWndProc = MainProc;
     wc.hInstance = inst;
     wc.hIcon = g_icon;
@@ -979,11 +1293,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
 
     RegisterHotKey(g_wnd, HK_NEXT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_UP);
     RegisterHotKey(g_wnd, HK_PREV, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_DOWN);
+    /* the short ones: Alt + Up / Down (while BD DPI runs they belong to it everywhere) */
+    RegisterHotKey(g_wnd, HK_ANEXT, MOD_ALT | MOD_NOREPEAT, VK_UP);
+    RegisterHotKey(g_wnd, HK_APREV, MOD_ALT | MOD_NOREPEAT, VK_DOWN);
     RegisterHotKey(g_wnd, HK_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '0');
     for (int i = 0; i < NSTAGE; i++)
         RegisterHotKey(g_wnd, HK_P0 + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '1' + i);
 
     g_hookThread = CreateThread(NULL, 0, HookThread, NULL, 0, &g_hookTid);
+    /* game driver: status now, writes on their own thread */
+    wcscpy_s(g_drvDir, g_exe);
+    if (WCHAR *s = wcsrchr(g_drvDir, L'\\')) *s = 0;
+    wcscat_s(g_drvDir, L"\\driver");
+    g_gd = GdQuery();
+    g_gdStarted = GdStart(g_wnd, WM_GAMEDRV);
     ApplyTuning();
     UpdateEngine();
 

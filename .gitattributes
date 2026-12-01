@@ -3,3 +3,8 @@
 *.h text
 *.rc text eol=crlf
 *.ico binary
+*.exe binary
+*.sys binary
+# vendored Raw Accel headers stay byte for byte as published (tag v1.7.1)
+src/rawaccel/** -text
+third_party/** -text

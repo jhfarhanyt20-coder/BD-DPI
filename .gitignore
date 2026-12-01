@@ -7,3 +7,4 @@ dist/
 *.exp
 *.lib
 .vs/
+driver/out/

@@ -4,6 +4,6 @@
 #pragma once
 #define BDDPI_VER_MAJOR 0
 #define BDDPI_VER_MINOR 0
-#define BDDPI_VER_PATCH 3
-#define BDDPI_VERSION_STR "0.0.3"
-#define BDDPI_VERSION_W   L"0.0.3"
+#define BDDPI_VER_PATCH 4
+#define BDDPI_VERSION_STR "0.0.4"
+#define BDDPI_VERSION_W   L"0.0.4"

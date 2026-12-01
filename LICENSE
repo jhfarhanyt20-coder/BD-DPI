@@ -70,6 +70,16 @@ and other intellectual property laws.
    responsible for following the rules of the games and services you use it
    with.
 
+   THIRD-PARTY COMPONENTS
+
+   Game mode uses Raw Accel (https://github.com/RawAccelOfficial/rawaccel),
+   Copyright (c) 2020 a1xd, under the MIT License: its signed driver,
+   installer and uninstaller files are included unmodified, and its settings
+   headers are compiled into BD DPI. Those components are licensed to you
+   under their own MIT License, reproduced in THIRD-PARTY-NOTICES.txt (shipped
+   next to BDDpi.exe), not under this license. This license covers BD DPI's
+   own work only. Raw Accel is not made by, and does not endorse, BD DPI.
+
 7. NO WARRANTY
 
    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
