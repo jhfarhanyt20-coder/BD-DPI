@@ -57,6 +57,9 @@ static int  g_base = 1000;
 /* fixed DPI stages, like a gaming mouse: they never change; you only pick one */
 static const int STAGE_DPI[NSTAGE] = {800, 1600, 3200, 6400};
 static int  g_dpi[NSTAGE] = {800, 1600, 3200, 6400};
+/* the DPI in use now: a stage sets it to that stage's value, the slider and the
+   wheel fine-tune it (50 or 1 at a time) without changing the stages */
+static int  g_live = 1600;
 static int  g_cur = 1;
 static int  g_xs = 100, g_ys = 100;
 static bool g_link = true, g_on = true;
@@ -262,6 +265,7 @@ static void LoadSettings(void)
         (void)k;
     }
     g_cur    = Clamp(GetI(L"Stage", 2) - 1, 0, NSTAGE - 1);
+    g_live   = Clamp(GetI(L"LiveDPI", STAGE_DPI[g_cur]), DPI_MIN, DPI_MAX);
     g_xs     = Clamp(GetI(L"XSens", 100), 10, 400);
     g_ys     = Clamp(GetI(L"YSens", 100), 10, 400);
     g_link   = GetI(L"LinkXY", 1) != 0;
@@ -292,6 +296,7 @@ static void SaveSettings(void)
     PutI(L"NativeDPI", g_base);
     for (int i = 0; i < NSTAGE; i++) { swprintf(k, 16, L"Stage%d", i + 1); PutI(k, g_dpi[i]); }
     PutI(L"Stage", g_cur + 1);
+    PutI(L"LiveDPI", g_live);
     PutI(L"XSens", g_xs);  PutI(L"YSens", g_ys);
     PutI(L"LinkXY", g_link); PutI(L"Enabled", g_on);
     PutI(L"LowLatency", g_lowlat); PutI(L"NoFilterKeys", g_nofk);
@@ -341,7 +346,7 @@ static void SetHook(void)
 
 static void UpdateEngine(void)
 {
-    double f = (double)g_dpi[g_cur] / g_base;
+    double f = (double)g_live / g_base;
     g_sx = f * g_xs / 100.0;
     g_sy = f * g_ys / 100.0;
     /* two missed updates: the engine stays off until BD DPI is updated */
@@ -350,7 +355,7 @@ static void UpdateEngine(void)
     /* game driver: latest value wins, the worker writes at most once per second */
     if (g_gdStarted) {
         if (UseDriver())
-            GdApply(true, GdOutputDpi(g_dpi[g_cur], g_base, g_xs), GdYxRatio(g_xs, g_ys));
+            GdApply(true, GdOutputDpi(g_live, g_base, g_xs), GdYxRatio(g_xs, g_ys));
         else if (g_drvLive || g_gameDirty)
             GdApply(false, 1000, 1);
     }
@@ -359,7 +364,7 @@ static void UpdateEngine(void)
         swprintf(g_nid.szTip, 128, L"BD DPI  |  Update required");
     else
         swprintf(g_nid.szTip, 128, L"BD DPI  |  %s%s  |  %d DPI  |  X %d%%  Y %d%%",
-                 g_on ? L"ON" : L"OFF", UseDriver() ? L"  |  GAME" : L"", g_dpi[g_cur], g_xs, g_ys);
+                 g_on ? L"ON" : L"OFF", UseDriver() ? L"  |  GAME" : L"", g_live, g_xs, g_ys);
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     SaveSettings();
@@ -376,7 +381,7 @@ static void PaintOsd(Graphics &g)
     SolidBrush dot(C(col));
     g.FillEllipse(&dot, 20.0f, 26.0f, 12.0f, 12.0f);
     if (g_on) {
-        swprintf(b, 32, L"%d", g_dpi[g_cur]);
+        swprintf(b, 32, L"%d", g_live);
         Txt(g, b, 44, 6, 120, 40, 30, C(COL_TEXT), AL_L, F_NUM, FontStyleBold);
         swprintf(b, 32, L"DPI  \x00B7  STAGE %d", g_cur + 1);
         Txt(g, b, 44, 36, 180, 20, 11, C(COL_DIM), AL_L, F_NUM);
@@ -411,6 +416,7 @@ static void ShowOsd(void)
 static void SelectStage(int i, bool osd)
 {
     g_cur = (i % NSTAGE + NSTAGE) % NSTAGE;
+    g_live = g_dpi[g_cur];                     /* a stage puts its own value back */
     UpdateEngine();
     if (osd) ShowOsd();
 }
@@ -486,7 +492,7 @@ static REAL DpiToX(int v) { return TX0 + (TX1 - TX0) * (v - DPI_MIN) / (REAL)(DP
 static int XToDpi(REAL x)
 {
     REAL f = (x - TX0) / (TX1 - TX0);
-    int v = DPI_MIN + (int)floorf(f * (DPI_MAX - DPI_MIN) / 50 + 0.5f) * 50;
+    int v = DPI_MIN + (int)floorf(f * (DPI_MAX - DPI_MIN) / 10 + 0.5f) * 10;
     return Clamp(v, DPI_MIN, DPI_MAX);
 }
 
@@ -655,7 +661,7 @@ static void PaintMain(Graphics &g)
     Pen sep(C(COL_LINE), 1);
     g.DrawLine(&sep, 279.5f, 44.0f, 279.5f, H);
     DrawMouse(g, scol);
-    swprintf(b, 96, L"%d", g_dpi[g_cur]);
+    swprintf(b, 96, L"%d", g_live);
     Txt(g, b, 0, 310, 280, 56, 52, C(g_on ? COL_TEXT : COL_DIM2), AL_C, F_NUM, FontStyleBold);
     swprintf(b, 96, L"DPI   \x00B7   STAGE %d", g_cur + 1);
     Txt(g, b, 0, 364, 280, 20, 12, C(COL_DIM), AL_C, F_NUM);
@@ -692,7 +698,7 @@ static void PaintMain(Graphics &g)
     /* ---------- tab content */
     if (g_tab == 0) {
         Section(g, IC_GAUGE, L"DPI STAGES", 116);
-        Txt(g, L"Fixed stages: click one, or Ctrl+Alt+1-4", RR - 320, 116, 320, 24, 12, C(COL_DIM2), AL_R);
+        Txt(g, L"Scroll: \x00B1" L"50   Shift+scroll: \x00B1" L"1   Stages: click or Alt+\x2191/\x2193", RR - 380, 116, 380, 24, 12, C(COL_DIM2), AL_R);
         /* track */
         FillRR(g, C(0x1E1E24), TX0, TRACK_Y - 2, TX1 - TX0, 4, 2);
         for (int v = 1000; v < DPI_MAX; v += 1000) {
@@ -705,10 +711,11 @@ static void PaintMain(Graphics &g)
             for (int i = 0; i < NSTAGE; i++) {
                 bool sel = i == g_cur;
                 if (sel != (pass == 1)) continue;
-                REAL x = DpiToX(g_dpi[i]), r = sel ? 9.0f : 6.0f;
+                /* the stages stay where they are; the big handle is the DPI in use now */
+                REAL x = DpiToX(sel ? g_live : g_dpi[i]), r = sel ? 9.0f : 6.0f;
                 if (sel) {
                     SolidBrush gl(C(STAGE_COL[i], 45)); g.FillEllipse(&gl, x - 16, TRACK_Y - 16, 32.0f, 32.0f);
-                    swprintf(b, 96, L"%d", g_dpi[i]);
+                    swprintf(b, 96, L"%d", g_live);
                     FillRR(g, C(STAGE_COL[i]), x - 30, TRACK_Y - 44, 60, 22, 6);
                     Txt(g, b, x - 30, TRACK_Y - 44, 60, 22, 13, C(0x000000), AL_C, F_NUM, FontStyleBold);
                 }
@@ -849,7 +856,7 @@ static void PaintMain(Graphics &g)
 /* ========================================================= interaction */
 static void DragTo(int id, REAL x)
 {
-    if (id == H_TRACK) { g_dpi[g_cur] = XToDpi(x); UpdateEngine(); }
+    if (id == H_TRACK) { int v = XToDpi(x); if (v != g_live) { g_live = v; UpdateEngine(); } }
     else if (id == H_XS || id == H_YS) {
         REAL f = (x - SL0) / (SL1 - SL0);
         int v = Clamp(10 + (int)floorf(f * 390 + 0.5f), 10, 400);
@@ -1020,7 +1027,7 @@ static void Click(int id, REAL x, REAL y)
     case H_ENGINE: Toggle(); break;
     case H_STARTUP: SetStartup(!StartupOn()); Redraw(); break;
     case H_CHIP0: case H_CHIP1: case H_CHIP2: case H_CHIP3:
-        if (id - H_CHIP0 != g_cur) SelectStage(id - H_CHIP0, true);   /* popup + sound on every change */
+        SelectStage(id - H_CHIP0, true);   /* popup + sound; also puts a fine-tuned DPI back to the stage */
         break;
     case H_NMINUS: g_base = Clamp(g_base - 50, 100, 20000); UpdateEngine(); break;
     case H_NPLUS:  g_base = Clamp(g_base + 50, 100, 20000); UpdateEngine(); break;
@@ -1030,16 +1037,11 @@ static void Click(int id, REAL x, REAL y)
     case H_PRESET:
         g_lowlat = true; g_nofk = true; g_kd = 0; g_kr = 31;
         ApplyTuning(); SaveSettings(); Redraw(); break;
-    case H_TRACK: {
-        /* stages are fixed: clicking near a marker picks that stage, nothing moves */
-        int best = -1; REAL bd = 40;
-        for (int i = 0; i < NSTAGE; i++) {
-            REAL d = fabsf(DpiToX(g_dpi[i]) - x);
-            if (d < bd) { bd = d; best = i; }
-        }
-        if (best >= 0 && best != g_cur) SelectStage(best, true);
+    case H_TRACK:
+        /* the slider: grab it anywhere and drag; the stages stay as they are */
+        DragTo(H_TRACK, x);
+        g_drag = H_TRACK; SetCapture(g_wnd);
         break;
-    }
     case H_XS: case H_YS: case H_KD: case H_KR:
         g_drag = id; SetCapture(g_wnd); DragTo(id, x); break;
     }
@@ -1049,7 +1051,11 @@ static void Click(int id, REAL x, REAL y)
 static void Wheel(int id, int dir)
 {
     /* over the stages the wheel moves to the next / previous stage (their DPI is fixed) */
-    if (id == H_TRACK || (id >= H_CHIP0 && id <= H_CHIP3)) {
+    if (id == H_TRACK) {
+        int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 50;
+        int v = Clamp(g_live + dir * step, DPI_MIN, DPI_MAX);
+        if (v != g_live) { g_live = v; UpdateEngine(); }
+    } else if (id >= H_CHIP0 && id <= H_CHIP3) {
         int i = Clamp(g_cur + dir, 0, NSTAGE - 1);
         if (i != g_cur) SelectStage(i, true);
     } else if (id == H_NMINUS || id == H_NPLUS) { g_base = Clamp(g_base + dir * 50, 100, 20000); UpdateEngine(); }

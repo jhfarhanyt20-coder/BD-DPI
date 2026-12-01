@@ -38,5 +38,9 @@ echo Done:  dist\BD-DPI-Setup.exe
 exit /b 0
 
 :sha
-powershell -NoProfile -Command "if ((Get-FileHash -LiteralPath '%~1' -Algorithm SHA256).Hash -ne '%~2') { exit 1 }" || (echo SHA-256 mismatch: %~1 & exit /b 1)
+rem certutil is part of every Windows (PowerShell's Get-FileHash is missing on some build machines)
+set "GOT="
+for /f "skip=1 delims=" %%h in ('certutil -hashfile "%~1" SHA256') do if not defined GOT set "GOT=%%h"
+set "GOT=%GOT: =%"
+if /i not "%GOT%"=="%~2" (echo SHA-256 mismatch: %~1 & exit /b 1)
 exit /b 0
