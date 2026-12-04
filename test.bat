@@ -14,5 +14,7 @@ where cl >nul 2>nul || call "C:\Program Files (x86)\Microsoft Visual Studio\18\B
 if not exist build mkdir build
 cl /nologo /O1 /W3 /utf-8 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Fobuild\ tests\update_test.cpp /Fe:build\update_test.exe /link /SUBSYSTEM:CONSOLE >nul || exit /b 1
 build\update_test.exe || exit /b 1
+cl /nologo /O1 /W3 /utf-8 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Fobuild\ tests\pointer_test.cpp /Fe:build\pointer_test.exe /link /SUBSYSTEM:CONSOLE >nul || exit /b 1
+build\pointer_test.exe || exit /b 1
 cl /nologo /O1 /W3 /std:c++17 /utf-8 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Fobuild\ tests\game_driver_test.cpp /Fe:build\game_driver_test.exe /link /SUBSYSTEM:CONSOLE >nul || exit /b 1
 build\game_driver_test.exe

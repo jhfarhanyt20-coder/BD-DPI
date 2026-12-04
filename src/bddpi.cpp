@@ -6,6 +6,9 @@
  * scales it by (stage DPI / native DPI) * X% / Y% with sub-pixel carry, and
  * re-sends it with SendInput. While active, Windows pointer speed is 10/20
  * (1:1) and "Enhance pointer precision" is off so the numbers are exact.
+ * "Exact aim" (pointer.h, on by default) keeps it off in game mode too, puts
+ * it back off if anything turns it on, and saves the user's own values in
+ * settings.ini so a crash cannot leave them changed.
  * Every Windows setting the app touches is changed for this session only and
  * restored on disable / exit / uninstall.
  *
@@ -21,6 +24,7 @@
 #include "ui.h"
 #include "update.h"
 #include "game_driver.h"
+#include "pointer.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -43,6 +47,7 @@
 #define WM_GAMEDRV  (WM_APP + 5)            /* wParam 1 = driver write ok, lParam 1 = on */
 #define WM_GAMETOOL (WM_APP + 6)            /* wParam = GD_RC_* of install / remove */
 #define TM_UPDATE   77
+#define TM_PTR      78                      /* exact aim: keeps acceleration off */
 #define UPD_EVERY   (6 * 60 * 60 * 1000)    /* look for updates every 6 hours */
 #define INJECT_TAG  0xBDD1u
 #define DPI_MIN     100
@@ -67,6 +72,7 @@ static bool g_lowlat = false, g_nofk = false;
 static int  g_kd = -1, g_kr = -1;           /* -1 = leave Windows value      */
 static int  g_tab = 0;
 static bool g_game = true;                  /* use the game driver when it runs */
+static bool g_exact = true;                 /* exact aim: pointer acceleration off */
 
 /* ------------------------------------------------------------ game mode */
 static GdStatus g_gd;                        /* last driver status            */
@@ -100,7 +106,7 @@ static DWORD  g_hookTid;
 static HANDLE g_hookThread;
 
 /* ------------------------------------------------------------ restore */
-static int  o_speed = 10, o_accel[3];  static bool o_ptr = false;
+static PtrVals o_ptrv = {10, {6, 10, 1}}; static bool o_ptr = false;
 static int  o_kd, o_kr;                static bool o_kb = false;
 static FILTERKEYS o_fk = {sizeof(FILTERKEYS)}; static bool o_fkSaved = false;
 static bool o_timer = false;
@@ -119,7 +125,7 @@ enum {
     H_NONE, H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_TAB3, H_ENGINE, H_STARTUP,
     H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS,
     H_XS, H_YS, H_LINK, H_LL, H_KD, H_KR, H_FK, H_PRESET, H_UPDATE, H_CHECK,
-    H_GAME, H_GINSTALL, H_GREMOVE, H_NVAL
+    H_GAME, H_GINSTALL, H_GREMOVE, H_NVAL, H_EXACT
 };
 #define NTAB 4
 enum { ID_SHOW = 200, ID_TOGGLE, ID_EXIT, HK_NEXT = 1, HK_PREV, HK_TOGGLE, HK_ANEXT, HK_APREV, HK_P0 = 10 };
@@ -168,20 +174,58 @@ static DWORD WINAPI HookThread(LPVOID)
 }
 
 /* ====================================================== windows tuning */
+static PtrVals PtrRead(void)
+{
+    PtrVals v = {10, {0, 0, 0}};
+    SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &v.speed, 0);
+    SystemParametersInfoW(SPI_GETMOUSE, 0, v.accel, 0);
+    return v;
+}
+
+/* session only (no ini / registry write): a Windows restart always brings the
+   user's own values back; settings.ini covers a crash inside the session */
+static void PtrWrite(const PtrVals &v)
+{
+    int a[3] = {v.accel[0], v.accel[1], v.accel[2]};
+    SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)v.speed, 0);
+    SystemParametersInfoW(SPI_SETMOUSE, 0, a, 0);
+}
+
 static void PointerRaw(bool raw)
 {
+    static const PtrVals flat = {10, {0, 0, 0}};
     if (raw && !o_ptr) {
-        int flat[3] = {0, 0, 0};
-        SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &o_speed, 0);
-        SystemParametersInfoW(SPI_GETMOUSE, 0, o_accel, 0);
+        WCHAR b[48];
+        o_ptrv = PtrRead();
+        PtrFormat(o_ptrv, b, 48);
+        WritePrivateProfileStringW(L"Pointer", L"Original", b, g_ini);
         o_ptr = true;
-        SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)10, 0);
-        SystemParametersInfoW(SPI_SETMOUSE, 0, flat, 0);
+        PtrWrite(flat);
     } else if (!raw && o_ptr) {
-        SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)o_speed, 0);
-        SystemParametersInfoW(SPI_SETMOUSE, 0, o_accel, 0);
+        PtrWrite(o_ptrv);
         o_ptr = false;
+        WritePrivateProfileStringW(L"Pointer", L"Original", NULL, g_ini);
     }
+}
+
+/* something (a game, a mouse tool, Control Panel) turned acceleration back on
+   while exact aim holds it off: switch it off again at once */
+static void PointerKeepFlat(void)
+{
+    static const PtrVals flat = {10, {0, 0, 0}};
+    if (o_ptr && !PtrIsFlat(PtrRead())) PtrWrite(flat);
+}
+
+/* start: the last run ended without restoring (crash / killed): put the user's
+   own Windows values back first */
+static void PointerRecover(void)
+{
+    WCHAR b[48];
+    PtrVals v;
+    GetPrivateProfileStringW(L"Pointer", L"Original", L"", b, 48, g_ini);
+    if (!b[0]) return;
+    if (PtrParse(b, &v)) PtrWrite(v);
+    WritePrivateProfileStringW(L"Pointer", L"Original", NULL, g_ini);
 }
 
 typedef LONG(NTAPI *NtSetTimerResolution_t)(ULONG, BOOLEAN, PULONG);
@@ -276,6 +320,7 @@ static void LoadSettings(void)
     g_kr     = Clamp(GetI(L"KeyRate", -1), -1, 31);
     g_game   = GetI(L"GameMode", 1) != 0;
     g_gameDirty = GetI(L"GameWritten", 0) != 0;
+    g_exact  = GetI(L"ExactAim", 1) != 0;
     /* the last release list seen online decides offline too */
     WCHAR w[UPD_MAX_TAGS * 16];
     GetPrivateProfileStringW(L"Update", L"Releases", L"", w, UPD_MAX_TAGS * 16, g_ini);
@@ -302,6 +347,7 @@ static void SaveSettings(void)
     PutI(L"LowLatency", g_lowlat); PutI(L"NoFilterKeys", g_nofk);
     PutI(L"KeyDelay", g_kd); PutI(L"KeyRate", g_kr);
     PutI(L"GameMode", g_game); PutI(L"GameWritten", g_gameDirty);
+    PutI(L"ExactAim", g_exact);
 }
 
 static bool StartupOn(void)
@@ -341,7 +387,10 @@ static bool UseDriver(void)
 static void SetHook(void)
 {
     bool live = g_on && !UpdBlocked();
-    InterlockedExchange(&g_active, live && !UseDriver() && !g_drvLive ? 1 : 0);
+    bool hook = live && !UseDriver() && !g_drvLive;
+    InterlockedExchange(&g_active, hook ? 1 : 0);
+    /* exact aim: Windows acceleration off, so fast and slow moves scale the same */
+    PointerRaw(PtrWantFlat(live, g_exact, hook));
 }
 
 static void UpdateEngine(void)
@@ -351,7 +400,6 @@ static void UpdateEngine(void)
     g_sy = f * g_ys / 100.0;
     /* two missed updates: the engine stays off until BD DPI is updated */
     bool live = g_on && !UpdBlocked();
-    PointerRaw(live);
     /* game driver: latest value wins, the worker writes at most once per second */
     if (g_gdStarted) {
         if (UseDriver())
@@ -448,6 +496,7 @@ static Box HitBox(int id)
     case H_XS:      return {SL0 - 12, 168, SL1 - SL0 + 24, 36};
     case H_YS:      return {SL0 - 12, 234, SL1 - SL0 + 24, 36};
     case H_LINK:    return {RR - 170, 112, 170, 34};
+    case H_EXACT:   return {RX, 300, RR - RX, 62};
     case H_LL:      return {RX, LAT_Y[0], RR - RX, 54};
     case H_KD:      return {KS0 - 12, LAT_Y[1], KS1 - KS0 + 24, 54};
     case H_KR:      return {KS0 - 12, LAT_Y[2], KS1 - KS0 + 24, 54};
@@ -470,7 +519,7 @@ static int HitTest(REAL x, REAL y)
 {
     static const int common[] = {H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_TAB3, H_ENGINE, H_STARTUP, H_CHECK};
     static const int tab0[] = {H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS, H_NVAL};
-    static const int tab1[] = {H_XS, H_YS, H_LINK};
+    static const int tab1[] = {H_XS, H_YS, H_LINK, H_EXACT};
     static const int tab2[] = {H_LL, H_KD, H_KR, H_FK, H_PRESET};
     static const int tab3[] = {H_GINSTALL, H_GAME, H_GREMOVE};
     /* blocked by two missed updates: only Update now, minimize and close work */
@@ -766,10 +815,12 @@ static void PaintMain(Graphics &g)
             swprintf(b, 96, L"%d%%", val[i]);
             Txt(g, b, SL1 + 14, cy[i] - 14, RR - SL1 - 28, 28, 18, C(COL_TEXT), AL_R, F_NUM, FontStyleBold);
         }
-        FillRR(g, C(0x0D1A1F), RX, 300, RR - RX, 62, 10);
-        Icon(g, IC_INFO, RX + 10, 300, 30, 62, 14, C(COL_ACCENT));
-        Txt(g, L"X / Y scale on top of the DPI stage. Unlink to set a different", RX + 44, 308, RR - RX - 52, 22, 12, C(COL_DIM));
-        Txt(g, L"horizontal and vertical speed, like on a gaming mouse.", RX + 44, 330, RR - RX - 52, 22, 12, C(COL_DIM));
+        /* exact aim: no pointer acceleration, so fast and slow moves match */
+        FillRR(g, C(g_hover == H_EXACT ? COL_CARD2 : COL_CARD), RX, 300, RR - RX, 62, 10);
+        Icon(g, IC_TARGET, RX + 8, 300, 34, 62, 15, C(COL_ACCENT));
+        Txt(g, L"Exact aim  (no acceleration)", RX + 44, 308, 360, 22, 14, C(COL_TEXT), AL_L, F_HEAD);
+        Txt(g, L"Fast or slow, same speed. Windows setting back on exit.", RX + 44, 332, RR - RX - 120, 20, 11, C(COL_DIM2));
+        Toggle(g, RR - 56, 300 + 20, g_exact, g_hover == H_EXACT);
         swprintf(b, 96, L"Effective speed   X \x00D7%.3f    Y \x00D7%.3f", (double)g_sx, (double)g_sy);
         Txt(g, b, RX, 384, RR - RX, 22, 12, C(COL_DIM), AL_L, F_NUM);
     } else if (g_tab == 2) {
@@ -1032,6 +1083,7 @@ static void Click(int id, REAL x, REAL y)
     case H_NMINUS: g_base = Clamp(g_base - 50, 100, 20000); UpdateEngine(); break;
     case H_NPLUS:  g_base = Clamp(g_base + 50, 100, 20000); UpdateEngine(); break;
     case H_LINK: g_link = !g_link; if (g_link) g_ys = g_xs; UpdateEngine(); break;
+    case H_EXACT: g_exact = !g_exact; UpdateEngine(); break;
     case H_LL: g_lowlat = !g_lowlat; ApplyTuning(); SaveSettings(); Redraw(); break;
     case H_FK: g_nofk = !g_nofk; ApplyTuning(); SaveSettings(); Redraw(); break;
     case H_PRESET:
@@ -1149,7 +1201,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_TIMER:
         if (wp == TM_UPDATE) { SetTimer(h, TM_UPDATE, UPD_EVERY, NULL); CheckForUpdates(); }
+        else if (wp == TM_PTR) PointerKeepFlat();
         return 0;
+    case WM_SETTINGCHANGE:
+        if (wp == SPI_SETMOUSE || wp == SPI_SETMOUSESPEED) PointerKeepFlat();
+        break;
     case WM_UPDCHECK:
         g_updChecking = false;
         g_updCheckFailed = !wp;
@@ -1253,6 +1309,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     CreateDirectoryW(dir, NULL);
     swprintf(g_ini, MAX_PATH, L"%s\\settings.ini", dir);
     LoadSettings();
+    PointerRecover();
 
     HDC dc = GetDC(NULL);
     g_ui = GetDeviceCaps(dc, LOGPIXELSY) / 96.0;
@@ -1320,6 +1377,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     ShowWindow(g_wnd, show);
     /* look for updates a few seconds after start, then every 6 hours */
     SetTimer(g_wnd, TM_UPDATE, 4000, NULL);
+    SetTimer(g_wnd, TM_PTR, 1000, NULL);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
