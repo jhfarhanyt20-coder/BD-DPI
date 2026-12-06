@@ -163,14 +163,38 @@ static LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(g_hook, code, wp, lp);
 }
 
-static DWORD WINAPI HookThread(LPVOID)
+static DWORD WINAPI HookThread(LPVOID ready)
 {
     MSG msg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);   /* message queue first, so WM_QUIT can arrive */
     g_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, GetModuleHandleW(NULL), 0);
+    SetEvent((HANDLE)ready);
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {}
     if (g_hook) UnhookWindowsHookEx(g_hook);
+    g_hook = NULL;
     return 0;
+}
+
+/* The low-level hook sits in front of EVERY mouse move, raw input for games
+   included: Windows waits for this thread before the move goes on. So it is
+   installed only while it really scales. In game mode the driver scales and no
+   hook is installed at all: the mouse goes straight to the game. */
+static void HookRun(bool on)
+{
+    if (on && !g_hookThread) {
+        HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_accx = g_accy = 0;
+        g_hookThread = CreateThread(NULL, 0, HookThread, ready, 0, &g_hookTid);
+        if (g_hookThread && ready) WaitForSingleObject(ready, 1000);
+        if (ready) CloseHandle(ready);
+    } else if (!on && g_hookThread) {
+        PostThreadMessageW(g_hookTid, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_hookThread, 1000);
+        CloseHandle(g_hookThread);
+        g_hookThread = NULL;
+        g_hookTid = 0;
+    }
 }
 
 /* ====================================================== windows tuning */
@@ -280,6 +304,7 @@ static void GameDriverOff(void)
 static void RestoreAll(void)
 {
     InterlockedExchange(&g_active, 0);
+    HookRun(false);
     GameDriverOff();
     PointerRaw(false);
     TimerRes(false);
@@ -389,6 +414,7 @@ static void SetHook(void)
     bool live = g_on && !UpdBlocked();
     bool hook = live && !UseDriver() && !g_drvLive;
     InterlockedExchange(&g_active, hook ? 1 : 0);
+    HookRun(hook);
     /* exact aim: Windows acceleration off, so fast and slow moves scale the same */
     PointerRaw(PtrWantFlat(live, g_exact, hook));
 }
@@ -1259,7 +1285,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         RestoreAll();
         SaveSettings();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
-        PostThreadMessageW(g_hookTid, WM_QUIT, 0, 0);
+        HookRun(false);
         PostQuitMessage(0);
         return 0;
     }
@@ -1363,7 +1389,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     for (int i = 0; i < NSTAGE; i++)
         RegisterHotKey(g_wnd, HK_P0 + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '1' + i);
 
-    g_hookThread = CreateThread(NULL, 0, HookThread, NULL, 0, &g_hookTid);
     /* game driver: status now, writes on their own thread */
     wcscpy_s(g_drvDir, g_exe);
     if (WCHAR *s = wcsrchr(g_drvDir, L'\\')) *s = 0;
@@ -1385,7 +1410,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
         DispatchMessageW(&msg);
     }
     RestoreAll();
-    if (g_hookThread) { WaitForSingleObject(g_hookThread, 1000); CloseHandle(g_hookThread); }
+    HookRun(false);
     GdiplusShutdown(g_gdip);
     if (mtx) CloseHandle(mtx);
     return 0;
