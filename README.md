@@ -28,8 +28,10 @@ for **any** mouse and keyboard on Windows 10/11. Pure C++ / Win32 / GDI+:
 ## Using it
 
 1. **DPI tab** – set **Native mouse DPI** to your mouse's real DPI (unknown?
-   office mice are usually 800–1600; 1000 is a good guess). Then set up to
-   4 stages. Drag the markers, click a stage card, or scroll over it (±50).
+   office mice are usually 800–1600; 1000 is a good guess). Then pick one of
+   6 stages (800, 1000, 1600, 2200, 3200, 6400). Click a stage card, scroll
+   over the cards, or use Alt+Up/Down. The 1600 stage keeps its 1600 DPI
+   speed with a Linear acceleration curve on top (0.3, Gain off, Cap Output 1.033).
 2. **Axis tab** – X / Y sensitivity 10–400 %. Turn off *Link X / Y* to set them
    separately.
 3. **Latency tab** – Low latency mode (0.5 ms system timer + high-priority

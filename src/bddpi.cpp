@@ -39,7 +39,7 @@
 #pragma comment(lib, "winmm.lib")      /* PlaySound: the stage sounds */
 #include <mmsystem.h>
 
-#define NSTAGE      4
+#define NSTAGE      6
 #define WM_TRAY     (WM_APP + 1)
 #define WM_APPQUIT  (WM_APP + 2)
 #define WM_UPDCHECK (WM_APP + 3)            /* wParam 1 = the release list was read */
@@ -55,17 +55,40 @@
 #define RUN_KEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 
 static const REAL W = 840, H = 510, RX = 304, RR = 812;
-static const DWORD STAGE_COL[NSTAGE] = {0x00D1FF, 0x2BE88A, 0xFFC400, 0xFF3DCB};
+static const DWORD STAGE_COL[NSTAGE] = {0x00D1FF, 0x7C8CFF, 0x2BE88A, 0xFF8A3D, 0xFFC400, 0xFF3DCB};
 
 /* ------------------------------------------------------------ settings */
 static int  g_base = 1000;
 /* fixed DPI stages, like a gaming mouse: they never change; you only pick one */
-static const int STAGE_DPI[NSTAGE] = {800, 1600, 3200, 6400};
-static int  g_dpi[NSTAGE] = {800, 1600, 3200, 6400};
+static const int STAGE_DPI[NSTAGE] = {800, 1000, 1600, 2200, 3200, 6400};
+static int  g_dpi[NSTAGE] = {800, 1000, 1600, 2200, 3200, 6400};
+/* the stages up to 0.0.6, to keep a saved stage choice */
+static const int OLD_STAGE_DPI[4] = {800, 1600, 3200, 6400};
+/* A stage may carry its own feel on top of its DPI: an acceleration curve
+   that works as a filter over stage DPI / native DPI. 1600 keeps its 1600 DPI
+   speed and adds the user's Raw Accel curve: Linear, Gain off, Acceleration
+   0.3, Cap Output 1.033, no offset (Y/X 1, no rotation).
+   sens 0 = the stage's own speed (stage DPI / native DPI); a fixed sens > 0
+   would replace it. */
+struct StageFeel { double sens; GdCurve curve; };
+static const StageFeel STAGE_FEEL[NSTAGE] = {
+    {0, {false, 0, 1, 0}},
+    {0, {false, 0, 1, 0}},
+    {0, {true, 0.3, 1.033, 0, GD_CURVE_LINEAR}},
+    {0, {false, 0, 1, 0}},
+    {0, {false, 0, 1, 0}},
+    {0, {false, 0, 1, 0}},
+};
 /* the DPI in use now: a stage sets it to that stage's value, the slider and the
    wheel fine-tune it (50 or 1 at a time) without changing the stages */
 static int  g_live = 1600;
-static int  g_cur = 1;
+/* the 1600 filter, switched with Ctrl+Alt+F or the tray menu: 0 Off, else
+   GD_CURVE_* + 1. Every shape has the same ceiling, so only the feel changes. */
+#define NFILTER (GD_CURVE_COUNT + 1)
+static int  g_filter = 1;
+static const WCHAR *FILTER_NAME[NFILTER] = {L"Off", L"Linear", L"Classic", L"Natural", L"Jump", L"Synchronous"};
+static bool g_osdFilter = false;            /* the popup shows the filter, not the stage */
+static int  g_cur = 2;
 static int  g_xs = 100, g_ys = 100;
 static bool g_link = true, g_on = true;
 static bool g_lowlat = false, g_nofk = false;
@@ -99,6 +122,10 @@ static bool  UpdBlocked(void) { return g_updBehind >= UPD_BLOCK_AT; }
 
 /* ------------------------------------------------------------ engine */
 static volatile double g_sx = 1.0, g_sy = 1.0;
+/* the stage's curve for the hook (outside game mode); set before g_hookCurveOn */
+static GdCurve g_hookCurve = {false, 0, 1, 0};
+static volatile LONG g_hookCurveOn = 0;
+static DWORD g_lastMoveMs = 0;
 static volatile LONG   g_active = 0;
 static double g_accx, g_accy;
 static HHOOK  g_hook;
@@ -123,12 +150,12 @@ static ULONG_PTR g_gdip;
 
 enum {
     H_NONE, H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_TAB3, H_ENGINE, H_STARTUP,
-    H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS,
+    H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_CHIP4, H_CHIP5, H_NMINUS, H_NPLUS,
     H_XS, H_YS, H_LINK, H_LL, H_KD, H_KR, H_FK, H_PRESET, H_UPDATE, H_CHECK,
     H_GAME, H_GINSTALL, H_GREMOVE, H_NVAL, H_EXACT
 };
 #define NTAB 4
-enum { ID_SHOW = 200, ID_TOGGLE, ID_EXIT, HK_NEXT = 1, HK_PREV, HK_TOGGLE, HK_ANEXT, HK_APREV, HK_P0 = 10 };
+enum { ID_SHOW = 200, ID_TOGGLE, ID_EXIT, HK_NEXT = 1, HK_PREV, HK_TOGGLE, HK_ANEXT, HK_APREV, HK_FILTER, HK_P0 = 10, ID_FILTER0 = 230 };
 
 static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -142,8 +169,16 @@ static LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp)
             if (GetCursorPos(&cur)) {
                 int dx = m->pt.x - cur.x, dy = m->pt.y - cur.y;
                 if (dx || dy) {
-                    g_accx += dx * g_sx;
-                    g_accy += dy * g_sy;
+                    double k = 1;
+                    if (g_hookCurveOn) {
+                        /* speed in counts per ms, the way the curve is defined */
+                        DWORD dt = m->time - g_lastMoveMs;
+                        if (dt < 1) dt = 1; else if (dt > 100) dt = 100;
+                        k = GdCurveScale(&g_hookCurve, sqrt((double)dx * dx + (double)dy * dy) / dt);
+                    }
+                    g_lastMoveMs = m->time;
+                    g_accx += dx * g_sx * k;
+                    g_accy += dy * g_sy * k;
                     int ix = (int)g_accx; g_accx -= ix;
                     int iy = (int)g_accy; g_accy -= iy;
                     if (ix || iy) {
@@ -333,7 +368,11 @@ static void LoadSettings(void)
         g_dpi[i] = STAGE_DPI[i];          /* fixed: older saved stage values are not used */
         (void)k;
     }
-    g_cur    = Clamp(GetI(L"Stage", 2) - 1, 0, NSTAGE - 1);
+    g_cur    = Clamp(GetI(L"Stage", 3) - 1, 0, NSTAGE - 1);
+    if (GetI(L"StageSet", 4) == 4) {        /* saved by 0.0.6 or older: 4 stages */
+        int old = OLD_STAGE_DPI[Clamp(GetI(L"Stage", 2) - 1, 0, 3)];
+        for (int i = 0; i < NSTAGE; i++) if (STAGE_DPI[i] == old) g_cur = i;
+    }
     g_live   = Clamp(GetI(L"LiveDPI", STAGE_DPI[g_cur]), DPI_MIN, DPI_MAX);
     g_xs     = Clamp(GetI(L"XSens", 100), 10, 400);
     g_ys     = Clamp(GetI(L"YSens", 100), 10, 400);
@@ -346,6 +385,7 @@ static void LoadSettings(void)
     g_game   = GetI(L"GameMode", 1) != 0;
     g_gameDirty = GetI(L"GameWritten", 0) != 0;
     g_exact  = GetI(L"ExactAim", 1) != 0;
+    g_filter = Clamp(GetI(L"Filter1600", 1), 0, NFILTER - 1);
     /* the last release list seen online decides offline too */
     WCHAR w[UPD_MAX_TAGS * 16];
     GetPrivateProfileStringW(L"Update", L"Releases", L"", w, UPD_MAX_TAGS * 16, g_ini);
@@ -366,6 +406,8 @@ static void SaveSettings(void)
     PutI(L"NativeDPI", g_base);
     for (int i = 0; i < NSTAGE; i++) { swprintf(k, 16, L"Stage%d", i + 1); PutI(k, g_dpi[i]); }
     PutI(L"Stage", g_cur + 1);
+    PutI(L"StageSet", NSTAGE);
+    PutI(L"Filter1600", g_filter);
     PutI(L"LiveDPI", g_live);
     PutI(L"XSens", g_xs);  PutI(L"YSens", g_ys);
     PutI(L"LinkXY", g_link); PutI(L"Enabled", g_on);
@@ -419,17 +461,36 @@ static void SetHook(void)
     PointerRaw(PtrWantFlat(live, g_exact, hook));
 }
 
+/* the stage's own feel applies while its DPI is in use (not fine-tuned);
+   a stage with a filter uses the filter picked now (Off = no curve) */
+static const StageFeel *CurrentFeel(void)
+{
+    static StageFeel now;
+    const StageFeel *s = &STAGE_FEEL[g_cur];
+    if (g_live != g_dpi[g_cur]) return NULL;
+    now = *s;
+    if (now.curve.on) {
+        if (g_filter <= 0) now.curve.on = false;
+        else now.curve.mode = g_filter - 1;
+    }
+    return now.sens > 0 || now.curve.on ? &now : NULL;
+}
+
 static void UpdateEngine(void)
 {
-    double f = (double)g_live / g_base;
+    const StageFeel *feel = CurrentFeel();
+    double f = feel && feel->sens > 0 ? feel->sens : (double)g_live / g_base;
     g_sx = f * g_xs / 100.0;
     g_sy = f * g_ys / 100.0;
+    InterlockedExchange(&g_hookCurveOn, 0);
+    if (feel && feel->curve.on) { g_hookCurve = feel->curve; InterlockedExchange(&g_hookCurveOn, 1); }
     /* two missed updates: the engine stays off until BD DPI is updated */
     bool live = g_on && !UpdBlocked();
     /* game driver: latest value wins, the worker writes at most once per second */
     if (g_gdStarted) {
         if (UseDriver())
-            GdApply(true, GdOutputDpi(g_live, g_base, g_xs), GdYxRatio(g_xs, g_ys));
+            GdApplyCurve(true, feel && feel->sens > 0 ? 1000.0 * feel->sens * g_xs / 100.0 : GdOutputDpi(g_live, g_base, g_xs),
+                         GdYxRatio(g_xs, g_ys), feel ? &feel->curve : NULL);
         else if (g_drvLive || g_gameDirty)
             GdApply(false, 1000, 1);
     }
@@ -454,7 +515,10 @@ static void PaintOsd(Graphics &g)
     LineRR(g, C(col, 160), .5f, .5f, 229, 63, 12, 1.2f);
     SolidBrush dot(C(col));
     g.FillEllipse(&dot, 20.0f, 26.0f, 12.0f, 12.0f);
-    if (g_on) {
+    if (g_osdFilter) {
+        Txt(g, FILTER_NAME[g_filter], 44, 6, 180, 40, 26, C(COL_TEXT), AL_L, F_NUM, FontStyleBold);
+        Txt(g, L"1600 FILTER  \x00B7  Ctrl+Alt+F", 44, 36, 180, 20, 11, C(COL_DIM), AL_L, F_NUM);
+    } else if (g_on) {
         swprintf(b, 32, L"%d", g_live);
         Txt(g, b, 44, 6, 120, 40, 30, C(COL_TEXT), AL_L, F_NUM, FontStyleBold);
         swprintf(b, 32, L"DPI  \x00B7  STAGE %d", g_cur + 1);
@@ -474,6 +538,7 @@ static LRESULT CALLBACK OsdProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 static void ShowOsd(void)
 {
+    g_osdFilter = false;
     RECT wa;
     int w = (int)(230 * g_ui), hh = (int)(64 * g_ui);
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
@@ -484,7 +549,7 @@ static void ShowOsd(void)
     /* about one and a half seconds, then it goes away by itself */
     SetTimer(g_osd, 1, 1500, NULL);
     /* BD DPI's own sound: a higher stage sounds higher; engine off falls */
-    PlaySoundW(MAKEINTRESOURCEW(g_on ? 201 + g_cur : 205), g_inst, SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
+    PlaySoundW(MAKEINTRESOURCEW(g_on ? 201 + g_cur : 210), g_inst, SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
 }
 
 static void SelectStage(int i, bool osd)
@@ -497,9 +562,18 @@ static void SelectStage(int i, bool osd)
 
 static void Toggle(void) { g_on = !g_on; UpdateEngine(); ShowOsd(); }
 
+/* next 1600 filter (Off, Linear, Classic, Natural, Jump, Synchronous); the
+   popup names it. It works at once when the 1600 stage is in use. */
+static void SetFilter(int f, bool osd)
+{
+    g_filter = (f % NFILTER + NFILTER) % NFILTER;
+    UpdateEngine();
+    if (osd) { ShowOsd(); g_osdFilter = true; InvalidateRect(g_osd, NULL, FALSE); }
+}
+
 /* ============================================================== layout */
 static const REAL TX0 = RX + 14, TX1 = RR - 14, TRACK_Y = 190;
-static const REAL CHIP_W = (RR - RX - 36) / 4;
+static const REAL CHIP_W = (RR - RX - 12 * (NSTAGE - 1)) / NSTAGE;
 static const REAL SL0 = RX + 96, SL1 = RR - 86;            /* axis sliders  */
 static const REAL KS0 = RX + 250, KS1 = RR - 96;           /* latency sliders */
 static const REAL LAT_Y[4] = {160, 222, 284, 346};
@@ -514,7 +588,7 @@ static Box HitBox(int id)
     case H_ENGINE:  return {20, 438, 244, 54};
     case H_STARTUP: return {RX, 460, 230, 32};
     case H_TRACK:   return {TX0 - 12, TRACK_Y - 20, TX1 - TX0 + 24, 40};
-    case H_CHIP0: case H_CHIP1: case H_CHIP2: case H_CHIP3:
+    case H_CHIP0: case H_CHIP1: case H_CHIP2: case H_CHIP3: case H_CHIP4: case H_CHIP5:
                     return {RX + (id - H_CHIP0) * (CHIP_W + 12), 232, CHIP_W, 66};
     case H_NMINUS:  return {RR - 168, 332, 36, 36};
     case H_NPLUS:   return {RR - 36, 332, 36, 36};
@@ -544,7 +618,7 @@ static Box HitBox(int id)
 static int HitTest(REAL x, REAL y)
 {
     static const int common[] = {H_MIN, H_CLOSE, H_TAB0, H_TAB1, H_TAB2, H_TAB3, H_ENGINE, H_STARTUP, H_CHECK};
-    static const int tab0[] = {H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_NMINUS, H_NPLUS, H_NVAL};
+    static const int tab0[] = {H_TRACK, H_CHIP0, H_CHIP1, H_CHIP2, H_CHIP3, H_CHIP4, H_CHIP5, H_NMINUS, H_NPLUS, H_NVAL};
     static const int tab1[] = {H_XS, H_YS, H_LINK, H_EXACT};
     static const int tab2[] = {H_LL, H_KD, H_KR, H_FK, H_PRESET};
     static const int tab3[] = {H_GINSTALL, H_GAME, H_GREMOVE};
@@ -620,7 +694,7 @@ static void DrawMouse(Graphics &g, DWORD col)
     for (int i = 0; i < NSTAGE; i++) {
         bool lit = i == g_cur && g_on;
         SolidBrush d(lit ? C(STAGE_COL[i]) : C(0x26262C));
-        g.FillEllipse(&d, cx - 27 + i * 16.0f, y0 + 104, 6.0f, 6.0f);
+        g.FillEllipse(&d, cx - 3 - (NSTAGE - 1) * 6.5f + i * 13.0f, y0 + 104, 6.0f, 6.0f);
     }
     /* bottom light bar */
     Pen bar(C(col, g_on ? 230 : 70), 3.0f);
@@ -805,10 +879,11 @@ static void PaintMain(Graphics &g)
             FillRR(g, C(sel ? COL_CARD2 : hov ? 0x151519 : COL_CARD), c.x, c.y, c.w, c.h, 10);
             LineRR(g, sel ? C(STAGE_COL[i]) : C(COL_LINE), c.x + .5f, c.y + .5f, c.w - 1, c.h - 1, 10, sel ? 1.6f : 1);
             SolidBrush d(C(STAGE_COL[i])); g.FillEllipse(&d, c.x + 14, c.y + 15, 8.0f, 8.0f);
-            swprintf(b, 96, L"STAGE %d", i + 1);
-            Txt(g, b, c.x + 28, c.y + 8, c.w - 32, 22, 11, C(COL_DIM), AL_L, F_HEAD);
+            bool filt = STAGE_FEEL[i].curve.on && g_filter > 0;
+            swprintf(b, 96, filt ? L"S%d \x00B7 FILTER" : L"STAGE %d", i + 1);
+            Txt(g, b, c.x + 26, c.y + 8, c.w - 28, 22, 10, C(filt ? STAGE_COL[i] : COL_DIM), AL_L, F_HEAD);
             swprintf(b, 96, L"%d", g_dpi[i]);
-            Txt(g, b, c.x + 12, c.y + 28, c.w - 16, 32, 24, C(sel ? COL_TEXT : 0xB8B8C2), AL_L, F_NUM, FontStyleBold);
+            Txt(g, b, c.x + 10, c.y + 28, c.w - 12, 32, 20, C(sel ? COL_TEXT : 0xB8B8C2), AL_L, F_NUM, FontStyleBold);
         }
         g.DrawLine(&sep, RX, 314.5f, RR, 314.5f);
         /* native dpi */
@@ -823,7 +898,11 @@ static void PaintMain(Graphics &g)
         if (g_hover == H_NVAL) LineRR(g, C(COL_ACCENT, 140), m.x + 42.5f, m.y + .5f, 83, 35, 8);
         swprintf(b, 96, L"%d", g_base);
         Txt(g, b, m.x + 42, m.y, 84, 36, 18, C(COL_TEXT), AL_C, F_NUM, FontStyleBold);
-        swprintf(b, 96, L"Speed multiplier   X \x00D7%.2f    Y \x00D7%.2f", (double)g_sx, (double)g_sy);
+        if (const StageFeel *fe = CurrentFeel())
+            swprintf(b, 96, L"Speed multiplier   X \x00D7%.2f    Y \x00D7%.2f    %s filter, up to \x00D7%.4g  (Ctrl+Alt+F)",
+                     (double)g_sx, (double)g_sy, FILTER_NAME[g_filter], fe->curve.capOut);
+        else
+            swprintf(b, 96, L"Speed multiplier   X \x00D7%.2f    Y \x00D7%.2f", (double)g_sx, (double)g_sy);
         Txt(g, b, RX, 384, RR - RX, 22, 12, C(COL_DIM), AL_L, F_NUM);
     } else if (g_tab == 1) {
         Section(g, IC_MOVE, L"AXIS SENSITIVITY", 116);
@@ -888,7 +967,7 @@ static void PaintMain(Graphics &g)
     Txt(g, L"Start with Windows", s.x + 50, s.y, 170, s.h, 13, C(COL_DIM));
     /* hotkeys live in the title bar now; the footer's right side is about updates */
     Icon(g, IC_KEYBOARD, 230, 0, 20, 44, 12, C(COL_DIM2));
-    Txt(g, L"Alt+\x2191/\x2193 stage   Ctrl+Alt+1-4 select   0 engine", 254, 0, 330, 44, 11, C(COL_DIM2), AL_L, F_NUM);
+    Txt(g, L"Alt+\x2191/\x2193 stage   Ctrl+Alt+1-6 select   0 engine", 254, 0, 330, 44, 11, C(COL_DIM2), AL_L, F_NUM);
 
     /* ---------- updates */
     WCHAR latest[40] = L"";
@@ -1103,7 +1182,7 @@ static void Click(int id, REAL x, REAL y)
     case H_TAB0: case H_TAB1: case H_TAB2: g_tab = id - H_TAB0; Redraw(); break;
     case H_ENGINE: Toggle(); break;
     case H_STARTUP: SetStartup(!StartupOn()); Redraw(); break;
-    case H_CHIP0: case H_CHIP1: case H_CHIP2: case H_CHIP3:
+    case H_CHIP0: case H_CHIP1: case H_CHIP2: case H_CHIP3: case H_CHIP4: case H_CHIP5:
         SelectStage(id - H_CHIP0, true);   /* popup + sound; also puts a fine-tuned DPI back to the stage */
         break;
     case H_NMINUS: g_base = Clamp(g_base - 50, 100, 20000); UpdateEngine(); break;
@@ -1133,7 +1212,7 @@ static void Wheel(int id, int dir)
         int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 50;
         int v = Clamp(g_live + dir * step, DPI_MIN, DPI_MAX);
         if (v != g_live) { g_live = v; UpdateEngine(); }
-    } else if (id >= H_CHIP0 && id <= H_CHIP3) {
+    } else if (id >= H_CHIP0 && id <= H_CHIP5) {
         int i = Clamp(g_cur + dir, 0, NSTAGE - 1);
         if (i != g_cur) SelectStage(i, true);
     } else if (id == H_NMINUS || id == H_NPLUS) { g_base = Clamp(g_base + dir * 50, 100, 20000); UpdateEngine(); }
@@ -1150,6 +1229,10 @@ static void TrayMenu(void)
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_SHOW, L"Open BD DPI");
     AppendMenuW(m, MF_STRING | (g_on ? MF_CHECKED : 0), ID_TOGGLE, L"Engine enabled");
+    HMENU fm = CreatePopupMenu();
+    for (int i = 0; i < NFILTER; i++)
+        AppendMenuW(fm, MF_STRING | (i == g_filter ? MF_CHECKED : 0), ID_FILTER0 + i, FILTER_NAME[i]);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)fm, L"1600 filter  (Ctrl+Alt+F)");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
     GetCursorPos(&p);
@@ -1224,6 +1307,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) == ID_SHOW) ShowMain();
         else if (LOWORD(wp) == ID_TOGGLE) Toggle();
         else if (LOWORD(wp) == ID_EXIT) DestroyWindow(h);
+        else if (LOWORD(wp) >= ID_FILTER0 && LOWORD(wp) < ID_FILTER0 + NFILTER) SetFilter(LOWORD(wp) - ID_FILTER0, true);
         return 0;
     case WM_TIMER:
         if (wp == TM_UPDATE) { SetTimer(h, TM_UPDATE, UPD_EVERY, NULL); CheckForUpdates(); }
@@ -1250,6 +1334,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == HK_NEXT || wp == HK_ANEXT) SelectStage(g_cur + 1, true);
         else if (wp == HK_PREV || wp == HK_APREV) SelectStage(g_cur - 1, true);
         else if (wp == HK_TOGGLE) Toggle();
+        else if (wp == HK_FILTER) SetFilter(g_filter + 1, true);
         else if (wp >= HK_P0 && wp < HK_P0 + NSTAGE) SelectStage((int)wp - HK_P0, true);
         return 0;
     case WM_TRAY:
@@ -1386,6 +1471,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     RegisterHotKey(g_wnd, HK_ANEXT, MOD_ALT | MOD_NOREPEAT, VK_UP);
     RegisterHotKey(g_wnd, HK_APREV, MOD_ALT | MOD_NOREPEAT, VK_DOWN);
     RegisterHotKey(g_wnd, HK_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '0');
+    RegisterHotKey(g_wnd, HK_FILTER, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F');
     for (int i = 0; i < NSTAGE; i++)
         RegisterHotKey(g_wnd, HK_P0 + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '1' + i);
 

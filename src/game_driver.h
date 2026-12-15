@@ -40,6 +40,31 @@ GdStatus GdQuery(void);
  * msg(wParam = 1 written / 0 failed, lParam = 1 on / 0 off) to notify. */
 bool GdStart(HWND notify, UINT msg);
 void GdApply(bool on, double outputDpi, double yxRatio);
+
+/* An optional acceleration curve for one stage, Raw Accel's "Linear" with
+ * Gain off: sensitivity = 1 + accel * (speed - offset), at most capOut
+ * (speed in counts per ms). on = false means constant sensitivity. */
+/* the curve's shape; every shape ends at the same ceiling (capOut), Gain off */
+enum {
+    GD_CURVE_LINEAR = 0,    /* 1 + accel x speed, straight up to the cap        */
+    GD_CURVE_CLASSIC,       /* 1 + (accel x speed)^2: softer start              */
+    GD_CURVE_NATURAL,       /* eases up to the cap and stays                    */
+    GD_CURVE_JUMP,          /* 1:1 when slow, the cap above 1 count/ms (smooth) */
+    GD_CURVE_SYNC,          /* below 1 when slow, above when fast, 1 at 1 c/ms  */
+    GD_CURVE_COUNT
+};
+struct GdCurve {
+    bool   on;
+    double accel;      /* Acceleration (Linear, Classic) */
+    double capOut;     /* Cap: Output / limit (>= 1)     */
+    double offset;     /* Input Offset                   */
+    int    mode;       /* GD_CURVE_*                     */
+};
+/* same as GdApply, with the curve (NULL = none) */
+void GdApplyCurve(bool on, double outputDpi, double yxRatio, const GdCurve *curve);
+/* the curve's multiplier at one speed (counts/ms), for the mouse hook outside
+ * game mode, so the stage feels the same there; 1 when the curve is off */
+double GdCurveScale(const GdCurve *curve, double speed);
 /* optionally writes "off", then stops the worker (bounded wait).
  * Returns true when the last value the driver accepted is "off". */
 bool GdStop(bool writeOff);

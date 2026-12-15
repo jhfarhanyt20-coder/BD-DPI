@@ -84,8 +84,73 @@ bool GdVersionOk(int major, int minor, int patch)
     return major == GD_NEED.major && minor == GD_NEED.minor && patch == GD_NEED.patch;
 }
 
+/* Raw Accel's "Linear" (classic, exponent 2) with Gain off, capped on output */
+static ra::accel_args GdCurveArgs(const GdCurve &c)
+{
+    ra::accel_args a{};
+    a.gain = ra::LEGACY;
+    a.input_offset = c.offset;
+    switch (c.mode) {
+    case GD_CURVE_CLASSIC:          /* classic, exponent 3, capped on output */
+        a.mode = ra::accel_mode::classic;
+        a.exponent_classic = 3;
+        a.acceleration = c.accel;
+        a.cap_mode = ra::cap_mode::out;
+        a.cap = {15, c.capOut};
+        break;
+    case GD_CURVE_NATURAL:          /* limit = the cap, eased in */
+        a.mode = ra::accel_mode::natural;
+        a.decay_rate = 0.1;
+        a.limit = c.capOut;
+        break;
+    case GD_CURVE_JUMP:             /* step to the cap at 1 count/ms, smoothed */
+        a.mode = ra::accel_mode::jump;
+        a.smooth = 0.5;
+        a.cap = {1, c.capOut};
+        break;
+    case GD_CURVE_SYNC:             /* 1/cap .. cap around 1 count/ms */
+        a.mode = ra::accel_mode::synchronous;
+        a.motivity = c.capOut;
+        a.gamma = 1;
+        a.sync_speed = 1;
+        a.smooth = 0.5;
+        break;
+    default:                        /* Linear: classic, exponent 2, capped on output */
+        a.mode = ra::accel_mode::classic;
+        a.exponent_classic = 2;
+        a.acceleration = c.accel;
+        a.cap_mode = ra::cap_mode::out;
+        a.cap = {15, c.capOut};
+        break;
+    }
+    return a;
+}
+
+static bool SameCurve(const GdCurve &a, const GdCurve &b)
+{
+    return a.on == b.on && (!a.on || (a.accel == b.accel && a.capOut == b.capOut && a.offset == b.offset && a.mode == b.mode));
+}
+
+/* the hook calls this for every move: the curve is built once and kept */
+double GdCurveScale(const GdCurve *c, double speed)
+{
+    static GdCurve key = {false, 0, 0, 0, -1};
+    static ra::modifier_settings ms;        /* the driver's own holder for a curve */
+    if (!c || !c->on || !(speed > 0)) return 1;
+    if (!SameCurve(key, *c) || key.mode != c->mode) {
+        ms = ra::modifier_settings{};
+        ms.prof.accel_x = GdCurveArgs(*c);
+        ms.prof.accel_y = ms.prof.accel_x;
+        ra::init_data(ms);
+        key = *c;
+    }
+    const ra::accel_args &args = ms.prof.accel_x;
+    double s = ms.data.accel_x.visit([&](auto &impl) { return impl(speed, args); }, args);
+    return s > 0 ? s : 1;
+}
+
 /* fills a packet the way Raw Accel's writer does; false if the profile is invalid */
-static bool GdBuild(GdPacket &p, double outputDpi, double yxRatio)
+static bool GdBuild(GdPacket &p, double outputDpi, double yxRatio, const GdCurve *curve = NULL)
 {
     p.base = ra::io_base{};
     p.base.modifier_data_size = 1;
@@ -93,6 +158,10 @@ static bool GdBuild(GdPacket &p, double outputDpi, double yxRatio)
     p.mod = ra::modifier_settings{};              /* name "default", noaccel on X and Y */
     p.mod.prof.accel_x.mode = ra::accel_mode::noaccel;
     p.mod.prof.accel_y.mode = ra::accel_mode::noaccel;
+    if (curve && curve->on) {                     /* one curve for the whole move (X and Y) */
+        p.mod.prof.accel_x = GdCurveArgs(*curve);
+        p.mod.prof.accel_y = p.mod.prof.accel_x;
+    }
     p.mod.prof.output_dpi = outputDpi;
     p.mod.prof.yx_output_dpi_ratio = yxRatio;
     if (!(outputDpi > 0) || !(yxRatio > 0)) return false;
@@ -121,7 +190,7 @@ static bool GdVersion(HANDLE h, ra::version_t &v)
 static GdPacket g_packet;                 /* used by the worker only */
 
 /* one blocking write (about 1 s inside the driver); false = not written */
-static bool GdWrite(bool on, double outputDpi, double yxRatio)
+static bool GdWrite(bool on, double outputDpi, double yxRatio, const GdCurve *curve = NULL)
 {
     HANDLE h = GdOpen();
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -133,7 +202,7 @@ static bool GdWrite(bool on, double outputDpi, double yxRatio)
         if (!on) {
             ra::io_base off{};                         /* clears every setting */
             ok = DeviceIoControl(h, ra::WRITE, &off, sizeof off, NULL, 0, &got, NULL) != 0;
-        } else if (GdBuild(g_packet, outputDpi, yxRatio)) {
+        } else if (GdBuild(g_packet, outputDpi, yxRatio, curve)) {
             ok = DeviceIoControl(h, ra::WRITE, &g_packet, (DWORD)sizeof g_packet, NULL, 0, &got, NULL) != 0;
         }
     }
@@ -194,8 +263,10 @@ static HWND   g_notify;
 static UINT   g_msg;
 static bool   g_pending, g_pOn, g_quit;
 static double g_pDpi = 1000, g_pYx = 1;
+static GdCurve g_pCurve, g_sCurve;          /* pending / accepted curve       */
 static bool   g_sent, g_sOn;                /* last value the driver accepted */
 static double g_sDpi, g_sYx;
+
 
 static DWORD WINAPI GdWorker(LPVOID)
 {
@@ -209,13 +280,13 @@ static DWORD WINAPI GdWorker(LPVOID)
                 if (q) return 0;
                 break;
             }
-            bool on = g_pOn; double dpi = g_pDpi, yx = g_pYx;
+            bool on = g_pOn; double dpi = g_pDpi, yx = g_pYx; GdCurve cv = g_pCurve;
             g_pending = false;
             LeaveCriticalSection(&g_cs);
 
-            if (g_sent && on == g_sOn && (!on || (dpi == g_sDpi && yx == g_sYx))) continue;
-            bool ok = GdWrite(on, dpi, yx);
-            if (ok) { g_sent = true; g_sOn = on; g_sDpi = dpi; g_sYx = yx; }
+            if (g_sent && on == g_sOn && (!on || (dpi == g_sDpi && yx == g_sYx && SameCurve(cv, g_sCurve)))) continue;
+            bool ok = GdWrite(on, dpi, yx, &cv);
+            if (ok) { g_sent = true; g_sOn = on; g_sDpi = dpi; g_sYx = yx; g_sCurve = cv; }
             if (g_notify) PostMessageW(g_notify, g_msg, ok ? 1 : 0, on ? 1 : 0);
         }
     }
@@ -232,14 +303,17 @@ bool GdStart(HWND notify, UINT msg)
     return g_thread != NULL;
 }
 
-void GdApply(bool on, double outputDpi, double yxRatio)
+void GdApplyCurve(bool on, double outputDpi, double yxRatio, const GdCurve *curve)
 {
     if (!g_thread) return;
     EnterCriticalSection(&g_cs);
     g_pending = true; g_pOn = on; g_pDpi = outputDpi; g_pYx = yxRatio;
+    g_pCurve = curve ? *curve : GdCurve{false, 0, 1, 0, 0};
     LeaveCriticalSection(&g_cs);
     SetEvent(g_event);
 }
+
+void GdApply(bool on, double outputDpi, double yxRatio) { GdApplyCurve(on, outputDpi, yxRatio, NULL); }
 
 bool GdStop(bool writeOff)
 {
