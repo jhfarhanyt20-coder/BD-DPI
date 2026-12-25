@@ -29,8 +29,9 @@ for **any** mouse and keyboard on Windows 10/11. Pure C++ / Win32 / GDI+:
 
 1. **DPI tab** – set **Native mouse DPI** to your mouse's real DPI (unknown?
    office mice are usually 800–1600; 1000 is a good guess). Then pick one of
-   6 stages (800, 1000, 1600, 2200, 3200, 6400). Click a stage card, scroll
-   over the cards, or use Alt+Up/Down. The 1600 stage keeps its 1600 DPI
+   7 stages (800, 1000, 1200, 1600, 2200, 3200, 6400). Click a stage card, scroll
+   over the cards, or use Alt+Up/Down. The arrow keys fine-tune the DPI in
+   use: 50 at a time (1200, 1250, 1300 ...), with Shift 10, with Ctrl 5. The 1600 stage keeps its 1600 DPI
    speed with a Linear acceleration curve on top (0.3, Gain off, Cap Output 1.033).
 2. **Axis tab** – X / Y sensitivity 10–400 %. Turn off *Link X / Y* to set them
    separately.
@@ -43,7 +44,10 @@ for **any** mouse and keyboard on Windows 10/11. Pure C++ / Win32 / GDI+:
 | Hotkey | Action |
 | --- | --- |
 | Alt + ↑ / ↓ (or Ctrl + Alt + ↑ / ↓) | Next / previous DPI stage (on-screen popup and sound) |
-| Ctrl + Alt + 1 … 4 | Pick a stage |
+| ← / → (or ↑ / ↓) in the DPI tab | DPI −/+ 50, with Shift 10, with Ctrl 5 |
+| Ctrl + Alt + ← / → | DPI −/+ 50 from anywhere, also in a game |
+| Ctrl + Alt + 1 … 7 | Pick a stage |
+| Ctrl + Alt + F | Next 1600 filter |
 | Ctrl + Alt + 0 | Engine on / off |
 
 Closing the window hides it to the tray; exit from the tray icon menu.

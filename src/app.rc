@@ -8,6 +8,7 @@
 204 WAVE "stage4.wav"
 205 WAVE "stage5.wav"
 206 WAVE "stage6.wav"
+207 WAVE "stage7.wav"
 210 WAVE "off.wav"
 
 VS_VERSION_INFO VERSIONINFO
